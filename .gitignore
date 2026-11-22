@@ -1,0 +1,15 @@
+.venv/
+__pycache__/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.runtime_data/
+.llm_cache/
+*.pyc
+*.pyo
+dist/
+build/
+*.egg-info/
+web/node_modules/
+web/dist/
+.env
