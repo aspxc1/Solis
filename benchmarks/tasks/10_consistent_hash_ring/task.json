@@ -1,0 +1,9 @@
+{
+  "task_id": "10_consistent_hash_ring",
+  "title": "Fix Consistent Hash Ring Wrap-Around, Virtual Node Removal, and Distinct Replication",
+  "difficulty": "hard",
+  "prompt": "Fix `ConsistentHashRing` in `hash_ring.py` so lookups wrap around clockwise past the largest hash point, `remove_node` removes all virtual nodes for the node, `get_nodes(key, count)` returns distinct physical nodes walking clockwise, and `test_public.py` passes.",
+  "entrypoint_files": ["hash_ring.py"],
+  "public_test_file": "test_public.py",
+  "hidden_test_file": "test_hidden.py"
+}

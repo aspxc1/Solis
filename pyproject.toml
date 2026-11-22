@@ -31,6 +31,7 @@ packages = ["src/agent_harness"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
 markers = [
     "docker: tests requiring a running Docker daemon and agent-harness-sandbox:latest image",
 ]

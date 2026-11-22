@@ -1,0 +1,9 @@
+{
+  "task_id": "04_semver_comparator",
+  "title": "Fix SemVer 2.0.0 Parsing and Precedence Comparison",
+  "difficulty": "medium",
+  "prompt": "Fix `parse_semver`, `compare_semver`, and `SemVer` ordering in `semver.py` to strictly follow SemVer 2.0.0 rules (prereleases sort before normal releases, numeric identifiers compare numerically and sort before alphanumeric identifiers, build metadata is ignored in precedence, and invalid strings raise ValueError).",
+  "entrypoint_files": ["semver.py"],
+  "public_test_file": "test_public.py",
+  "hidden_test_file": "test_hidden.py"
+}
