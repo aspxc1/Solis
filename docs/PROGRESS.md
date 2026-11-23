@@ -1,0 +1,14 @@
+# Progress Checkpoints
+
+Each milestone/sub-step appends a 6-line checkpoint block recording verified evidence and unverified behavior.
+
+```text
+milestone: Milestone 1 — Setup, Spec Archival & Repo Inspection (Amendment Adopted)
+files I changed: none
+files you changed: docs/handoff-original.md, docs/handoff-amendment.md, docs/DECISIONS.md, docs/PROGRESS.md
+verification commands and results: .venv\Scripts\pytest.exe -q tests\test_types.py tests\test_llm.py -> passed (16 passed in 7.71s); .venv\Scripts\ruff.exe check src tests -> passed (All checks passed!); .venv\Scripts\mypy.exe --config-file pyproject.toml src -> passed (Success: no issues found in 6 source files); .venv\Scripts\python.exe -c "import docker; c = docker.from_env(); print('ping:', c.ping())" -> failed (DockerException: CreateFile The system cannot find the file specified)
+unverified behavior: tests/test_benchmarks_valid.py (not run in this session); Docker image build, Docker file-transfer probe, and all Docker sandbox tests (not run because a prerequisite is missing: Docker CLI/daemon unavailable)
+my next action: Provide the promised behavior and smallest failing input for the first bug (or pick an existing task / one of the two offered ideas) so we can write the task statement and first regression assertion, and ensure Docker Desktop is available when we reach the Milestone 1 Docker probe.
+```
+
+
