@@ -12,4 +12,7 @@ build/
 *.egg-info/
 web/node_modules/
 web/dist/
+web/public/demo-data.json
+exports/
+*.bundle.json
 .env

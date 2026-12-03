@@ -17,6 +17,14 @@
 ### D-003 (2026-11-23) — Commit Attribution & Privacy
 - **Decision:** Keep the repository private. Assistant commits only files it authored; user commits core runtime/eval implementations so git history preserves authorship. Never force-push or rewrite history.
 
+### D-004 (2026-12-03) — Adopted Takeaways from External Harness Review & v2 Scope
+- **Adopted into v1 (low complexity, high payoff):**
+  1. Decoupled offline re-grading (`grade` / `regrade` for \$0) and crash-resumable per-attempt sweep persistence.
+  2. Deterministic `$0` trajectory checks alongside hidden `pytest` outcomes (`ran_tests_before_finish`, `edited_only_manifest_files`, `recovered_after_tool_error`).
+  3. Freezing real Milestone 2 LLM failure traces into permanent `ScriptedMockLLMClient` regression fixtures.
+  4. Backend-agnostic `SandboxProtocol` so execution/grading/replay stay decoupled from Docker SDK types.
+- **Deferred to v2 (only after Milestone 4 completes):** bounded `search_files` / read-only `ruff`+`mypy` diagnostics, explicit logged context compaction, cloud/microVM sandbox backends (`ModalSandbox`/Firecracker/gVisor), empirically benchmarked multi-agent/persona loops, optional secondary LLM-as-a-Judge, and optional interactive TUI.
+
 ---
 
 ## Probes
@@ -36,6 +44,6 @@
 ---
 
 ## Pending Milestone 1 Decisions
-1. **Threat model:** Draft the short threat model before writing sandbox code.
-2. **First task & manifest:** Author the first task (or pick one existing task) and define the editable-files manifest.
-3. **Docker file-transfer mechanism:** Run the real Docker probe (exec tar streaming vs per-run named volume) once a Docker daemon is reachable and choose between the two options.
+1. **Threat model:** Drafted in `docs/THREAT_MODEL.md` (Step 1.1; kept current as code evolves).
+2. **First task & manifest:** Next step (Step 1.2) — author or choose one bug + editable-files manifest.
+3. **Docker file-transfer mechanism:** Run the real Docker probe (exec tar streaming vs per-run named volume) in Step 1.4 once a Docker daemon is reachable and choose between the two options.

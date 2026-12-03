@@ -11,4 +11,13 @@ unverified behavior: tests/test_benchmarks_valid.py (not run in this session); D
 my next action: Provide the promised behavior and smallest failing input for the first bug (or pick an existing task / one of the two offered ideas) so we can write the task statement and first regression assertion, and ensure Docker Desktop is available when we reach the Milestone 1 Docker probe.
 ```
 
+```text
+milestone: Milestone 1, Step 1.1 — Architecture Plan & Threat Model
+files I changed: none
+files you changed: docs/ARCHITECTURE_PLAN.md, docs/THREAT_MODEL.md, docs/DECISIONS.md, docs/PROGRESS.md, README.md, .gitignore
+verification commands and results: .venv\Scripts\pytest.exe -q tests\test_types.py tests\test_llm.py -> passed (16 passed in 3.02s); .venv\Scripts\ruff.exe check src tests -> passed (All checks passed!); .venv\Scripts\mypy.exe --config-file pyproject.toml src -> passed (Success: no issues found in 6 source files)
+unverified behavior: tests/test_benchmarks_valid.py (not run in this session); Docker image build, Docker file-transfer probe, and all Docker sandbox tests (not run because a prerequisite is missing: Docker CLI/daemon unavailable)
+my next action: Review docs/THREAT_MODEL.md, answer the quick Step 1.1 threat-model check, and choose/define the first bug for Step 1.2.
+```
+
 
