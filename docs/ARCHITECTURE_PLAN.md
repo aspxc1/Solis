@@ -180,11 +180,22 @@ Work strictly **one milestone and one sub-step at a time**, pausing for discussi
 
 ## v2 Roadmap (Potential Extras — Only After v1 Milestone 4 Is Done)
 
-1. **v2.1 — Context Engineering for Larger Multi-File Repos:** Bounded `search_files` (`grep`), read-only `ruff`/`mypy` diagnostics tool inside container, and explicit logged compaction events (preserving Playback/Re-Execution integrity).
-2. **v2.2 — Cloud / MicroVM Sandbox Backends:** `ModalSandbox` or Firecracker/gVisor behind `SandboxProtocol` for multi-tenant isolation and elastic parallel sweeps.
-3. **v2.3 — Multi-Agent & Persona Experimentation:** Read-only `Explore` subagent or `Plan -> Build -> Review` workflow empirically benchmarked against the v1 single-agent baseline.
-4. **v2.4 — Expanded Eval Modes & CI Regression Gate:** Multi-file real-repo tasks, optional Pydantic LLM-as-a-Judge strictly for secondary qualitative signals, and a CI gate replaying frozen failure fixtures in <5s for \$0.
-5. **v2.5 — Interactive Terminal Mode (TUI):** Optional `prompt_toolkit` + `Rich` live terminal interface wired to the same `AgentLoop` + `DockerSandbox` runtime.
+1. **v2.1 — Context Engineering, AST Repo Maps & Hybrid Code RAG:**
+   - Bounded `search_files` (`grep`/ripgrep), read-only `ruff`/`mypy` diagnostics tool inside container, and explicit logged compaction events (preserving Playback/Re-Execution integrity).
+   - **AST Repo Map & Structural Editing:** Compact `ast`/`tree-sitter` symbol index (files → classes → function signatures) + `replace_symbol` edit tool to cut browsing tokens and string-match edit errors.
+   - **Hybrid AST-Chunked Code RAG:** SQLite FTS5 BM25 + AST-chunked local embeddings, empirically A/B benchmarked against lexical `grep`-only on multi-file repos using our own `pass@1`, token cost, and noise-floor harness.
+2. **v2.2 — Cloud / MicroVM & Polyglot Sandbox Backends:**
+   - `ModalSandbox` or Firecracker/gVisor behind `SandboxProtocol` for stronger multi-tenant isolation and elastic parallel sweeps.
+   - **Polyglot Sandbox Images:** TypeScript/Node and C/C++ (`gcc`/`clang` + AddressSanitizer) Dockerfiles reusing the same runtime and grader abstractions.
+3. **v2.3 — Test-Time Scaling & Multi-Agent Experimentation:**
+   - **Best-of-N / Verification-Guided Search:** Built on v1 Forking + Grader to sample $N$ candidate fixes in parallel, rank via public tests + diff size + lint/type checks, and plot real accuracy vs. dollar cost curves.
+   - Read-only `Explore` subagent or `Plan -> Build -> Review` workflow empirically benchmarked against the v1 single-agent baseline.
+4. **v2.4 — Adversarial Red-Team Suite, Expanded Evals & CI Gate:**
+   - **Adversarial & Prompt-Injection Red-Team Eval Suite:** Tasks whose issue text or code comments try to trick the agent (`conftest.py` tampering, env exfiltration, fork bombs) to stress-test `THREAT_MODEL.md` and the anti-cheat grader.
+   - Multi-file real-repo tasks, optional Pydantic LLM-as-a-Judge strictly for secondary qualitative signals (never replacing hidden tests), and a CI gate replaying frozen failure fixtures in <5s for \$0.
+5. **v2.5 — Observability Flamegraphs & Interactive TUI:**
+   - **OpenTelemetry Span Export & Latency Flamegraphs:** Structured spans across LLM calls, Docker `exec`, snapshotting, and grading to break down wall-clock bottlenecks.
+   - Optional `prompt_toolkit` + `Rich` live terminal interface wired to the same `AgentLoop` + `DockerSandbox` runtime.
 
 ---
 
