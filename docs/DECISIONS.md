@@ -25,6 +25,17 @@
   4. Backend-agnostic `SandboxProtocol` so execution/grading/replay stay decoupled from Docker SDK types.
 - **Deferred to v2 (only after Milestone 4 completes):** bounded `search_files` / read-only `ruff`+`mypy` diagnostics, explicit logged context compaction, cloud/microVM sandbox backends (`ModalSandbox`/Firecracker/gVisor), empirically benchmarked multi-agent/persona loops, optional secondary LLM-as-a-Judge, and optional interactive TUI.
 
+### D-005 (2026-12-08) — Refinements from AI Engineer Harness Workshop (Tejas Kumar, IBM)
+- **Adopted into v1:**
+  1. Declarative `ToolRegistry` (`{name, description, args_model, handler}`) decoupled from `AgentLoop` (Milestone 1 Step 1.6).
+  2. Actionable "Agent Experience" recovery hints on truncated outputs and blocked actions (Milestone 1–2).
+  3. Optional `cached_prompt_tokens` accounting in `TokenUsage` + keeping system prompt and tool schemas prefix-stable for provider-side prompt caching (Milestone 2).
+  4. Lightweight canary pre-flight probe when checking local Ollama effective context limits (Milestone 2).
+- **Added to v2 roadmap:**
+  1. Pricing-cliff-aware logged compaction triggers in `v2.1`.
+  2. Phased clean-context execution (`run_phase` + structured handoff notes) benchmarked against single-loop runs in `v2.3`.
+  3. Pluggable tool policy gate (`allow` / `deny` / `askFirst`) for interactive TUI mode in `v2.5`.
+
 ---
 
 ## Probes

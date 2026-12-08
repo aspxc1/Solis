@@ -120,9 +120,10 @@ agent-harness/
 - **Reproducibility:** Pin base image by `@sha256:` digest and exact `pytest==...` version; set `PYTHONDONTWRITEBYTECODE=1` and `PYTHONHASHSEED=0`; run `pytest -p no:cacheprovider`; record the local Docker image ID with every run.
 
 ### 2. Agent Loop, Provider & Circuit Breakers (`llm.py`, `runtime/agent_loop.py`, `runtime/breakers.py`)
+- **Declarative tool registry:** Bundle each tool as `{name, description, args_model (Pydantic v2), handler}` inside a `ToolRegistry` decoupled from `AgentLoop` rather than hardcoding `if/elif` branching inside the loop.
 - **Single provider & single tool call per turn:** Request `parallel_tool_calls=False` where supported. If a model still returns multiple tool calls, execute the first and return a `"not executed"` `ToolResult` for every remaining `tool_call_id` so the next request stays protocol-valid.
-- **Explicit turn outcomes:** Define clear state transitions for: text-only turn, explicit finish, invalid Pydantic tool arguments (fed back to model), and output-limit truncation (broken tool-call JSON). Failing test assertions count as a **successful tool call with failing test outcome**, never a tool error.
-- **Context & provider safety:** Bound each tool result size and add an explicit `context_overflow` stop reason (no auto-summarization in v1). Add per-request host deadline + small bounded retries (rate limit / 5xx) tracked separately from agent steps; treat token `usage` as optional. API keys live strictly in host env vars—never in containers, traces, logs, caches, or exports. Disable `DiskCachedLLMClient` during all measured eval runs.
+- **Explicit turn outcomes & actionable Agent Experience (AX):** Define clear state transitions for: text-only turn, explicit finish, invalid Pydantic tool arguments (fed back to model), and output-limit truncation (broken tool-call JSON). Failing test assertions count as a **successful tool call with failing test outcome**, never a tool error. Whenever outputs are truncated or actions are blocked, include a concise actionable recovery hint (e.g., `"[truncated at 16 KB — pass start_line/end_line to read_file]"`).
+- **Context, prefix-cache & provider safety:** Bound each tool result size and add an explicit `context_overflow` stop reason (no auto-summarization in v1). Keep system prompts and tool definitions strictly static at the front of `messages` so provider-side prefix caching hits automatically, and parse optional `cached_prompt_tokens` alongside `prompt_tokens` and `completion_tokens`. Add per-request host deadline + small bounded retries (rate limit / 5xx) tracked separately from agent steps; treat token `usage` as optional. If testing local Ollama models, run a short **canary pre-flight probe** to verify the true effective context limit. API keys live strictly in host env vars—never in containers, traces, logs, caches, or exports. Disable `DiskCachedLLMClient` during all measured eval runs.
 - **Staged breakers:**
   - *Milestone 2:* step cap, monotonic wall-clock cap (injected clock), max output tokens per request, and budget cap (labeled `"hard"` only when worst-case next call cost is bounded beforehand; record estimated vs. reported usage side-by-side).
   - *Milestone 3:* exact-duplicate call detector (unchanged workspace identity) and A-B-A-B oscillation detector keyed on **normalized failing test IDs** (with a negative test proving legitimate edit-and-retest never false-trips).
@@ -155,11 +156,11 @@ Work strictly **one milestone and one sub-step at a time**, pausing for discussi
 3. **Trusted grader (`src/agent_harness/evals/grader.py`, `tests/test_grader.py`).** Fresh workspace + editable files only + grader-owned tests/config + exact test IDs/outcomes + \$0 offline re-grade.
 4. **Docker file-transfer probe & pinned image (`docker/sandbox.Dockerfile`).** Real probe logged in [DECISIONS.md](DECISIONS.md); user picks Option A vs. Option B.
 5. **Path validators & minimal `DockerSandbox` (`runtime/paths.py`, `runtime/sandbox.py`, `tests/`).** Pure path/symlink/leading-`-` + archive checks, `InMemoryFakeSandbox`, and labeled `DockerSandbox` with orphan reaping and UID 1000 editability verified.
-6. **Scripted run & repeatable acceptance command (`runtime/agent_loop.py`, `cli.py`).** Scripted read → edit → test run saving JSON run record + candidate artifact, verified by one command proving all 6 Milestone 1 checks pass and 0 labeled containers remain.
+6. **Scripted run & repeatable acceptance command (`runtime/agent_loop.py`, `cli.py`).** Declarative `ToolRegistry` + scripted read → edit → test run saving JSON run record + candidate artifact, verified by one command proving all 6 Milestone 1 checks pass and 0 labeled containers remain.
 
 ### Milestone 2: One Real Provider, One Observable Run
-- Provider adapter hardening (`llm.py`: host deadline, bounded retries tracked separately, optional `usage`, `parallel_tool_calls=False`, Ollama context check if used).
-- Streamed bounded `exec_create`/`exec_start(stream=True)`/`exec_inspect` + host deadline kill fallback + distinct OOM reporting (`runtime/sandbox.py`).
+- Provider adapter hardening (`llm.py` & `types.py`: host deadline, bounded retries tracked separately, optional `usage` including `cached_prompt_tokens`, static prompt/tool prefix, `parallel_tool_calls=False`, Ollama canary context check if used).
+- Streamed bounded `exec_create`/`exec_start(stream=True)`/`exec_inspect` (with actionable truncation hints) + host deadline kill fallback + distinct OOM reporting (`runtime/sandbox.py`).
 - Starting limits (`runtime/breakers.py`: step cap, injected monotonic wall-clock cap, max output tokens, bounded-budget accounting).
 - First SQLite WAL trace store (`runtime/trace_store.py`: `BEGIN IMMEDIATE`, 1 connection/thread, ordered append-only `messages`, unique `(run_id, step_index)`, `schema_version`, zero credentials/headers).
 - Deterministic trajectory checks (`evals/trajectory.py`) + CLI to run, inspect, re-grade, and freeze real failures into regression fixtures.
@@ -181,21 +182,22 @@ Work strictly **one milestone and one sub-step at a time**, pausing for discussi
 ## v2 Roadmap (Potential Extras — Only After v1 Milestone 4 Is Done)
 
 1. **v2.1 — Context Engineering, AST Repo Maps & Hybrid Code RAG:**
-   - Bounded `search_files` (`grep`/ripgrep), read-only `ruff`/`mypy` diagnostics tool inside container, and explicit logged compaction events (preserving Playback/Re-Execution integrity).
+   - Bounded `search_files` (`grep`/ripgrep), read-only `ruff`/`mypy` diagnostics tool inside container, and explicit logged compaction events (preserving Playback/Re-Execution integrity) triggered on **pricing-cliff / degradation thresholds**, not only near 100% window capacity.
    - **AST Repo Map & Structural Editing:** Compact `ast`/`tree-sitter` symbol index (files → classes → function signatures) + `replace_symbol` edit tool to cut browsing tokens and string-match edit errors.
    - **Hybrid AST-Chunked Code RAG:** SQLite FTS5 BM25 + AST-chunked local embeddings, empirically A/B benchmarked against lexical `grep`-only on multi-file repos using our own `pass@1`, token cost, and noise-floor harness.
 2. **v2.2 — Cloud / MicroVM & Polyglot Sandbox Backends:**
    - `ModalSandbox` or Firecracker/gVisor behind `SandboxProtocol` for stronger multi-tenant isolation and elastic parallel sweeps.
    - **Polyglot Sandbox Images:** TypeScript/Node and C/C++ (`gcc`/`clang` + AddressSanitizer) Dockerfiles reusing the same runtime and grader abstractions.
-3. **v2.3 — Test-Time Scaling & Multi-Agent Experimentation:**
+3. **v2.3 — Test-Time Scaling, Phased Execution & Multi-Agent Experimentation:**
    - **Best-of-N / Verification-Guided Search:** Built on v1 Forking + Grader to sample $N$ candidate fixes in parallel, rank via public tests + diff size + lint/type checks, and plot real accuracy vs. dollar cost curves.
+   - **Phased Clean-Context Execution (`run_phase` + Handoff Note):** Split long-horizon tasks into discrete phases starting with clean context + structured handoff notes, empirically benchmarked against a single continuous loop.
    - Read-only `Explore` subagent or `Plan -> Build -> Review` workflow empirically benchmarked against the v1 single-agent baseline.
 4. **v2.4 — Adversarial Red-Team Suite, Expanded Evals & CI Gate:**
    - **Adversarial & Prompt-Injection Red-Team Eval Suite:** Tasks whose issue text or code comments try to trick the agent (`conftest.py` tampering, env exfiltration, fork bombs) to stress-test `THREAT_MODEL.md` and the anti-cheat grader.
    - Multi-file real-repo tasks, optional Pydantic LLM-as-a-Judge strictly for secondary qualitative signals (never replacing hidden tests), and a CI gate replaying frozen failure fixtures in <5s for \$0.
-5. **v2.5 — Observability Flamegraphs & Interactive TUI:**
+5. **v2.5 — Observability Flamegraphs, Policy Gates & Interactive TUI:**
    - **OpenTelemetry Span Export & Latency Flamegraphs:** Structured spans across LLM calls, Docker `exec`, snapshotting, and grading to break down wall-clock bottlenecks.
-   - Optional `prompt_toolkit` + `Rich` live terminal interface wired to the same `AgentLoop` + `DockerSandbox` runtime.
+   - Optional `prompt_toolkit` + `Rich` live terminal interface wired to the same `AgentLoop` + `DockerSandbox` runtime, paired with a pluggable tool policy gate (`allow` / `deny` / `askFirst`) returning clean AX guidance on denial.
 
 ---
 
