@@ -36,6 +36,10 @@
   2. Phased clean-context execution (`run_phase` + structured handoff notes) benchmarked against single-loop runs in `v2.3`.
   3. Pluggable tool policy gate (`allow` / `deny` / `askFirst`) for interactive TUI mode in `v2.5`.
 
+### D-006 (2026-12-10) — Toggleable Advisory Post-Edit Diagnostics Hook
+- **Decision:** Keep an optional `post_tool_hook` / `stop_hook` seam on `AgentLoop` (`None` by default in Milestone 1), and wire a toggleable **advisory (non-blocking)** post-edit diagnostics hook (`python -m py_compile` + optionally pinned `ruff`) in Milestone 2.
+- **Reason:** Gives coding-agent runs immediate syntax/lint feedback without trapping incomplete WIP code, keeps eval runs unmasked by default, and provides a clean A/B independent variable (*baseline loop vs. post-edit diagnostics*) for Milestone 4.
+
 ---
 
 ## Probes
