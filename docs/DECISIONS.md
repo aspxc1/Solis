@@ -38,7 +38,11 @@
 
 ### D-006 (2026-12-10) — Toggleable Advisory Post-Edit Diagnostics Hook
 - **Decision:** Keep an optional `post_tool_hook` / `stop_hook` seam on `AgentLoop` (`None` by default in Milestone 1), and wire a toggleable **advisory (non-blocking)** post-edit diagnostics hook (`python -m py_compile` + optionally pinned `ruff`) in Milestone 2.
-- **Reason:** Gives coding-agent runs immediate syntax/lint feedback without trapping incomplete WIP code, keeps eval runs unmasked by default, and provides a clean A/B independent variable (*baseline loop vs. post-edit diagnostics*) for Milestone 4.
+- **Reason:** Gives coding-agent runs immediate syntax/lint feedback without trapping incomplete WIP code, keeps eval runs unmasked by default, and provides a clean A/B independent variable (*baseline loop vs. post-edit diagnostics*) for later evals.
+
+### D-007 (2026-12-10) — Scope Pivot (Path A): v1 Coding Agent Runtime First, v2.0 Eval Lab
+- **Decision:** Focus **v1 (Milestones 1–3)** exclusively on the hardened coding agent runtime (`runtime/`), SQLite WAL trace store, snapshots/playback/re-execution/forking, CLI, and local read-only Trace Viewer (`api/`, `web/`). Move the anti-cheat fresh-container Grader and statistical `pass@k` Eval Harness (`evals/`) to **`v2.0`**.
+- **Reason:** Avoids juggling two complex systems simultaneously while preserving zero rework via a strict one-way dependency boundary (`evals/` imports `runtime/`, never the reverse). Existing 12 tasks under `benchmarks/tasks/` remain untouched for `v2.0`, using one small fixture to smoke-test Milestone 1.
 
 ---
 
@@ -60,5 +64,4 @@
 
 ## Pending Milestone 1 Decisions
 1. **Threat model:** Drafted in `docs/THREAT_MODEL.md` (Step 1.1; kept current as code evolves).
-2. **First task & manifest:** Next step (Step 1.2) — author or choose one bug + editable-files manifest.
-3. **Docker file-transfer mechanism:** Run the real Docker probe (exec tar streaming vs per-run named volume) in Step 1.4 once a Docker daemon is reachable and choose between the two options.
+2. **Docker file-transfer mechanism:** Run the real Docker probe (exec tar streaming vs per-run named volume) in Step 1.3 once Docker Desktop is reachable and choose between the two options.

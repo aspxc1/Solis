@@ -20,4 +20,13 @@ unverified behavior: tests/test_benchmarks_valid.py (not run in this session); D
 my next action: Review docs/THREAT_MODEL.md, answer the quick Step 1.1 threat-model check, and choose/define the first bug for Step 1.2.
 ```
 
+```text
+milestone: Milestone 1 — Scope Pivot to Path A (v1 Coding Agent Runtime First, v2.0 Eval Lab)
+files I changed: none
+files you changed: docs/ARCHITECTURE_PLAN.md, docs/DECISIONS.md, docs/THREAT_MODEL.md, docs/PROGRESS.md, README.md
+verification commands and results: docs-only update; existing tests/linters not re-run in this turn
+unverified behavior: tests/test_benchmarks_valid.py (not run in this session); Docker image build, file-transfer probe, and Docker sandbox tests (not run because a prerequisite is missing: Docker CLI/daemon unavailable)
+my next action: Begin Milestone 1, Step 1.2 (pure path & archive safety validators in runtime/paths.py) whenever ready after Python prep.
+```
+
 
