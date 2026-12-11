@@ -29,4 +29,13 @@ unverified behavior: tests/test_benchmarks_valid.py (not run in this session); D
 my next action: Begin Milestone 1, Step 1.2 (pure path & archive safety validators in runtime/paths.py) whenever ready after Python prep.
 ```
 
+```text
+milestone: Milestone 1, Step 1.2 (Scaffold) — Path & Archive Validator Stubs, Failing Tests & Repo Relocation
+files I changed: none (authored test_file_jump & test_cleanup_path invariants in chat)
+files you changed: docs/DECISIONS.md, docs/PROGRESS.md, src/agent_harness/runtime/paths.py, tests/test_paths.py
+verification commands and results: .venv\Scripts\pytest.exe -q tests\test_types.py tests\test_llm.py -> passed (16 passed); .venv\Scripts\pytest.exe -q tests\test_paths.py -> failed as intended (46 failed, 0 passed, all NotImplementedError); .venv\Scripts\ruff.exe check src tests -> passed (All checks passed!); .venv\Scripts\mypy.exe --config-file pyproject.toml src -> passed (Success: no issues found in 7 source files)
+unverified behavior: tests/test_benchmarks_valid.py (not run in this session); Docker image build, file-transfer probe, and Docker sandbox tests (not run because a prerequisite is missing: Docker CLI/daemon unavailable)
+my next action: Open C:\Users\asere\Projects\agent-harness as your active workspace, implement normalize_workspace_path and validate_tar_archive in src/agent_harness/runtime/paths.py, and reply with "review".
+```
+
 

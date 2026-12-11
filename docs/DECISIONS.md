@@ -44,6 +44,12 @@
 - **Decision:** Focus **v1 (Milestones 1–3)** exclusively on the hardened coding agent runtime (`runtime/`), SQLite WAL trace store, snapshots/playback/re-execution/forking, CLI, and local read-only Trace Viewer (`api/`, `web/`). Move the anti-cheat fresh-container Grader and statistical `pass@k` Eval Harness (`evals/`) to **`v2.0`**.
 - **Reason:** Avoids juggling two complex systems simultaneously while preserving zero rework via a strict one-way dependency boundary (`evals/` imports `runtime/`, never the reverse). Existing 12 tasks under `benchmarks/tasks/` remain untouched for `v2.0`, using one small fixture to smoke-test Milestone 1.
 
+### D-008 (2026-12-11) — Path & Archive Validator Rules (Step 1.2) and Repo Location
+- **Decision:**
+  1. Strictly reject any `".."` segment in workspace paths (Option A) rather than lexically collapsing it, since all file tools are root-anchored at `/workspace` and never require parent traversal.
+  2. Reject duplicate normalized paths within `.tar` archives and support an optional `strip_prefix` parameter (e.g., `"workspace"` for Docker `get_archive` payloads).
+  3. Relocate the local repository from `C:\Users\asere\.gemini\antigravity\scratch\agent-harness` to `C:\Users\asere\Projects\agent-harness` and rebuild `.venv` in place.
+
 ---
 
 ## Probes
