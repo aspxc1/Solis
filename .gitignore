@@ -16,3 +16,4 @@ web/public/demo-data.json
 exports/
 *.bundle.json
 .env
+.idea/
