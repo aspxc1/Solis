@@ -15,18 +15,6 @@ from agent_harness.runtime.paths import (
     validate_tar_archive,
 )
 
-# --- User-authored core invariants ---
-
-
-def test_file_jump() -> None:
-    with pytest.raises(UnsafePathError):
-        normalize_workspace_path("src/../code.py")
-
-
-def test_cleanup_path() -> None:
-    assert normalize_workspace_path("./src/b.py") == "src/b.py"
-
-
 # --- Helpers ---
 
 
@@ -69,6 +57,7 @@ def _build_tar(
     ("raw_path", "expected"),
     [
         ("app.py", "app.py"),
+        ("./src/b.py", "src/b.py"),
         ("src/utils/helper.py", "src/utils/helper.py"),
         ("./a//b/./c.py", "a/b/c.py"),
         ("src/pkg/", "src/pkg"),
@@ -92,6 +81,7 @@ def test_normalize_root_path_behavior(raw_root: str) -> None:
     [
         "..",
         "../etc/passwd",
+        "src/../code.py",
         "a/b/../../c",
         "a/..",
     ],
