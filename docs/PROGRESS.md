@@ -38,4 +38,13 @@ unverified behavior: tests/test_benchmarks_valid.py (not run in this session); D
 my next action: Open C:\Users\asere\Projects\agent-harness as your active workspace, implement normalize_workspace_path and validate_tar_archive in src/agent_harness/runtime/paths.py, and reply with "review".
 ```
 
+```text
+milestone: Milestone 1, Step 1.2 — Pure Path & Archive Safety Validators Complete
+files I changed: src/agent_harness/runtime/paths.py (normalize_workspace_path)
+files you changed: src/agent_harness/runtime/paths.py (validate_tar_archive, per request), docs/PROGRESS.md
+verification commands and results: .venv\Scripts\pytest.exe -q tests\test_paths.py -> passed (46 passed in 0.10s); .venv\Scripts\pytest.exe -q tests\test_types.py tests\test_llm.py -> passed (16 passed in 1.64s); .venv\Scripts\ruff.exe check src tests -> passed (All checks passed!); .venv\Scripts\mypy.exe --config-file pyproject.toml src -> passed (Success: no issues found in 7 source files)
+unverified behavior: tests/test_benchmarks_valid.py (not run in this session); Docker image build, file-transfer probe, and Docker sandbox tests (not run because a prerequisite is missing: Docker CLI/daemon unavailable)
+my next action: Inspect git diff src/agent_harness/runtime/paths.py, commit paths.py, and install/start Docker Desktop when ready for Step 1.3 (Dockerfile pinning + Docker file-transfer probe).
+```
+
 
