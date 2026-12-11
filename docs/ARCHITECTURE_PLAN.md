@@ -160,7 +160,9 @@ Plugs directly onto v1's finished `runtime/` via the one-way `evals/ -> runtime/
    - **AST Repo Map & Structural Editing:** Compact `ast`/`tree-sitter` symbol index + `replace_symbol` edit tool.
    - **Hybrid AST-Chunked Code RAG:** SQLite FTS5 BM25 + AST-chunked local embeddings benchmarked against lexical `grep`-only on multi-file repos.
    - **Host-Mediated Docs & Web RAG (`search_docs`):** Runs strictly on the **trusted host controller** so containers remain `network_mode="none"`, supporting pinned offline eval docs indexes and trace-logged allow-listed interactive lookups.
-2. **v2.2 — Cloud / MicroVM & Polyglot Sandbox Backends:** `ModalSandbox` or Firecracker/gVisor behind `SandboxProtocol`, plus TypeScript/Node and C/C++ (`gcc`/`clang` + AddressSanitizer) Dockerfiles.
+2. **v2.2 — Cloud / MicroVM, Polyglot Sandboxes & Host-Mediated Package Installs:**
+   - `ModalSandbox` or Firecracker/gVisor behind `SandboxProtocol`, plus TypeScript/Node and C/C++ (`gcc`/`clang` + AddressSanitizer) Dockerfiles.
+   - **Host-Mediated Mid-Run Package Installation (`request_package`):** Behind a human `askFirst` gate (or pinned package allowlist), the trusted host installs requested pinned packages into a derived ephemeral Docker image layer or read-only wheelhouse, restores the workspace snapshot into a fresh offline container, and resumes the loop—keeping containers strictly `network_mode="none"`.
 3. **v2.3 — Test-Time Scaling, Phased Execution & Multi-Agent Experimentation:** Best-of-$N$ verification-guided search atop v1 forking, `run_phase` clean-context handoff notes, and read-only `Explore` / `Plan -> Build -> Review` loops benchmarked against the v1 baseline.
 4. **v2.4 — Adversarial Red-Team Suite, Expanded Evals & CI Gate:** Prompt-injection/tampering red-team tasks, multi-file real-repo tasks, optional secondary Pydantic LLM-as-a-Judge, and a CI gate replaying frozen failure fixtures in <5s for \$0.
 5. **v2.5 — Observability Flamegraphs, Policy Gates & Interactive TUI:** OpenTelemetry span export + latency flamegraphs, pluggable tool policy gates (`allow` / `deny` / `askFirst`), and an optional `prompt_toolkit` + `Rich` TUI.
