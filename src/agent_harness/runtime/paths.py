@@ -1,6 +1,9 @@
 """Pure workspace path and in-memory tar archive safety validators."""
 
+import io
+import tarfile
 from dataclasses import dataclass
+from pathlib import PurePosixPath
 
 
 class UnsafePathError(ValueError):
@@ -31,27 +34,26 @@ class ValidatedTarEntry:
 
 
 def normalize_workspace_path(raw_path: str, *, allow_root: bool = False) -> str:
-    """Validate and normalize a workspace-relative POSIX path.
 
-    Useful stdlib module: ``pathlib.PurePosixPath``.
+    if not raw_path.strip():
+        raise UnsafePathError("Path is empty")
+    if any(ch in raw_path for ch in ("\x00","\n","\r","\\")):
+        raise UnsafePathError("Path contains forbidden characters")
 
-    Contract:
-    - Reject empty or whitespace-only strings.
-    - Reject NUL bytes (``"\\x00"``), newlines/CR (``"\\n"``, ``"\\r"``), backslashes
-      (``"\\\\"``), and absolute paths (leading ``"/"``).
-    - Parse with ``PurePosixPath`` and strictly reject any ``".."`` segment, even
-      in-bounds forms such as ``"src/../code.py"`` (Decision D-008).
-    - Reject any path segment starting with ``"-"`` (prevents CLI flag injection
-      such as ``"-rf"`` or ``"src/--help"``).
-    - Allow legitimate dotfiles like ``".gitignore"`` or ``"src/..hidden"`` (only
-      exact ``".."`` is parent traversal; only leading ``"-"`` is rejected).
-    - If the normalized path resolves to workspace root (``"."``, ``"./"``, ``"./."``):
-      return ``"."`` when ``allow_root=True``, otherwise raise ``UnsafePathError``.
-    - Return the canonical POSIX relative path without leading ``"./"``, trailing
-      ``"/"``, or duplicate ``"//"``.
-    """
-    # TODO(you): implement workspace path normalization and validation.
-    raise NotImplementedError("TODO: implement normalize_workspace_path")
+    path = PurePosixPath(raw_path)
+    if path.is_absolute():
+        raise UnsafePathError("Path is absolute")
+
+    for part in path.parts:
+        if part == ".." or part.startswith("-"):
+            raise UnsafePathError("Path contains forbidden characters")
+
+    if not path.parts:
+        if allow_root:
+            return "."
+        raise UnsafePathError("Path resolves to root")
+
+    return str(path)
 
 
 def validate_tar_archive(
@@ -60,34 +62,93 @@ def validate_tar_archive(
     strip_prefix: str | None = None,
     limits: ArchiveLimits | None = None,
 ) -> list[ValidatedTarEntry]:
-    """Validate an untrusted tar (or tar.gz) archive purely in memory.
+    """Validate an untrusted tar (or tar.gz) archive in memory and return its entries."""
+    effective_limits = limits if limits is not None else ArchiveLimits()
 
-    Useful stdlib modules: ``io.BytesIO``, ``tarfile``.
+    normalized_prefix: str | None = None
+    if strip_prefix is not None:
+        try:
+            normalized_prefix = normalize_workspace_path(strip_prefix)
+        except UnsafePathError as exc:
+            raise UnsafeArchiveError(f"Unsafe strip_prefix: {strip_prefix!r}") from exc
 
-    Contract:
-    - Default ``limits`` to ``ArchiveLimits()``.
-    - Open ``archive_bytes`` purely in memory via
-      ``tarfile.open(fileobj=io.BytesIO(archive_bytes), mode="r:*")``; catch
-      ``(tarfile.TarError, EOFError, OSError)`` and raise ``UnsafeArchiveError``.
-      Never extract anything to disk.
-    - Enforce total archive member count ``<= limits.max_members``.
-    - Accept regular files (``member.isreg()``) and directories (``member.isdir()``)
-      ONLY; reject symlinks, hardlinks, FIFOs, devices, etc. with ``UnsafeArchiveError``.
-    - Validate and normalize each ``member.name`` using
-      ``normalize_workspace_path(..., allow_root=True)`` (translating ``UnsafePathError``
-      into ``UnsafeArchiveError``).
-    - When ``strip_prefix`` is set (normalized cleanly, e.g. ``"workspace"``): skip the
-      bare prefix directory entry itself (reject if a non-directory has that exact
-      name); require all other entries to start with ``f"{prefix}/"`` and strip that
-      prefix; reject entries outside the prefix.
-    - When ``strip_prefix is None``: skip bare root directory entry ``"."`` (reject
-      if not a directory).
-    - Reject duplicate normalized workspace-relative paths (Decision D-008) with
-      ``UnsafeArchiveError``.
-    - Reject negative ``member.size``; for regular files enforce
-      ``member.size <= limits.max_file_bytes`` and cumulative
-      ``total_bytes <= limits.max_total_bytes`` (directories contribute ``0``).
-    - Return ``list[ValidatedTarEntry]`` with ``mode = member.mode & 0o777``.
-    """
-    # TODO(you): implement in-memory tar archive validation.
-    raise NotImplementedError("TODO: implement validate_tar_archive")
+    try:
+        with tarfile.open(fileobj=io.BytesIO(archive_bytes), mode="r:*") as tf:
+            members = tf.getmembers()
+    except (tarfile.TarError, EOFError, OSError) as exc:
+        raise UnsafeArchiveError(f"Invalid or corrupt tar archive: {exc}") from exc
+
+    if len(members) > effective_limits.max_members:
+        raise UnsafeArchiveError(
+            f"Archive has {len(members)} members, exceeding limit {effective_limits.max_members}"
+        )
+
+    entries: list[ValidatedTarEntry] = []
+    seen: set[str] = set()
+    total_bytes = 0
+
+    for member in members:
+        if not (member.isreg() or member.isdir()):
+            raise UnsafeArchiveError(
+                f"Unsupported tar member type for {member.name!r}; "
+                "only regular files and directories are allowed"
+            )
+
+        try:
+            norm_path = normalize_workspace_path(member.name, allow_root=True)
+        except UnsafePathError as exc:
+            raise UnsafeArchiveError(f"Unsafe tar member path {member.name!r}: {exc}") from exc
+
+        if normalized_prefix is not None:
+            if norm_path == normalized_prefix:
+                if not member.isdir():
+                    raise UnsafeArchiveError(
+                        f"Expected prefix entry {normalized_prefix!r} to be a directory"
+                    )
+                continue
+            prefix_slash = f"{normalized_prefix}/"
+            if not norm_path.startswith(prefix_slash):
+                raise UnsafeArchiveError(
+                    f"Tar entry {member.name!r} is outside prefix {normalized_prefix!r}"
+                )
+            rel_path = norm_path.removeprefix(prefix_slash)
+        else:
+            if norm_path == ".":
+                if not member.isdir():
+                    raise UnsafeArchiveError("Root tar entry '.' must be a directory")
+                continue
+            rel_path = norm_path
+
+        if rel_path in seen:
+            raise UnsafeArchiveError(f"Duplicate tar entry path: {rel_path!r}")
+        seen.add(rel_path)
+
+        if member.size < 0:
+            raise UnsafeArchiveError(f"Negative member size for {rel_path!r}: {member.size}")
+
+        if member.isreg():
+            if member.size > effective_limits.max_file_bytes:
+                raise UnsafeArchiveError(
+                    f"File {rel_path!r} ({member.size} bytes) exceeds limit "
+                    f"{effective_limits.max_file_bytes}"
+                )
+            total_bytes += member.size
+            if total_bytes > effective_limits.max_total_bytes:
+                raise UnsafeArchiveError(
+                    f"Archive expanded size ({total_bytes} bytes) exceeds limit "
+                    f"{effective_limits.max_total_bytes}"
+                )
+            size = member.size
+        else:
+            size = 0
+
+        entries.append(
+            ValidatedTarEntry(
+                path=rel_path,
+                is_dir=member.isdir(),
+                size=size,
+                mode=member.mode & 0o777,
+            )
+        )
+
+    return entries
