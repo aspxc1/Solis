@@ -58,8 +58,7 @@ agent-harness/
 │   ├── handoff-amendment.md        # Verbatim amendment (takes precedence)
 │   ├── ARCHITECTURE_PLAN.md        # Canonical architecture & milestone plan (Path A: v1 + v2)
 │   ├── THREAT_MODEL.md             # Security boundary & trust model (kept current)
-│   ├── DECISIONS.md                # Design decisions & real behavior probes
-│   └── PROGRESS.md                 # 6-line checkpoint log
+│   └── DECISIONS.md                # Design decisions & real behavior probes
 ├── docker/
 │   └── sandbox.Dockerfile          # Pinned base digest, pinned pytest, deterministic env vars
 ├── benchmarks/
@@ -182,4 +181,4 @@ Plugs directly onto v1's finished `runtime/` via the one-way `evals/ -> runtime/
   .venv\Scripts\python.exe -m agent_harness verify-m1
   docker ps -a --filter "label=agent_harness.managed=true"
   ```
-- **Three-state reporting:** Every checkpoint in [PROGRESS.md](PROGRESS.md) records `passed`, `failed`, or `not run because a prerequisite is missing`, citing exact commands and observed outputs.
+- **Three-state reporting:** Every verification summary records `passed`, `failed`, or `not run because a prerequisite is missing`, citing exact commands and observed outputs.

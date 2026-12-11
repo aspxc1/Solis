@@ -7,7 +7,6 @@ A hardened Docker coding-agent runtime, SQLite WAL trace store (supporting offli
 - [Architecture & Milestone Plan](docs/ARCHITECTURE_PLAN.md)
 - [Threat Model](docs/THREAT_MODEL.md)
 - [Design Decisions & Probe Log](docs/DECISIONS.md)
-- [Progress Checkpoints](docs/PROGRESS.md)
 
 ## Repository Overview
 
