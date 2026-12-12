@@ -165,7 +165,7 @@ Plugs directly onto v1's finished `runtime/` via the one-way `evals/ -> runtime/
    - **Host-Mediated Mid-Run Package Installation (`request_package`):** Behind a human `askFirst` gate (or pinned package allowlist), the trusted host installs requested pinned packages into a derived ephemeral Docker image layer or read-only wheelhouse, restores the workspace snapshot into a fresh offline container, and resumes the loop—keeping containers strictly `network_mode="none"`.
 3. **v2.3 — Test-Time Scaling, Phased Execution & Multi-Agent Experimentation:** Best-of-$N$ verification-guided search atop v1 forking, `run_phase` clean-context handoff notes, and read-only `Explore` / `Plan -> Build -> Review` loops benchmarked against the v1 baseline.
 4. **v2.4 — Adversarial Red-Team Suite, Expanded Evals & CI Gate:** Prompt-injection/tampering red-team tasks, multi-file real-repo tasks, optional secondary Pydantic LLM-as-a-Judge, and a CI gate replaying frozen failure fixtures in <5s for \$0.
-5. **v2.5 — Observability Flamegraphs, Policy Gates & Interactive TUI:** OpenTelemetry span export + latency flamegraphs, pluggable tool policy gates (`allow` / `deny` / `askFirst`), and an optional `prompt_toolkit` + `Rich` TUI.
+5. **v2.5 — Observability Flamegraphs, Policy Gates & Interactive TUI / Local GUI Runner:** OpenTelemetry span export + latency flamegraphs, pluggable tool policy gates (`allow` / `deny` / `askFirst`), and an optional interactive runner—either a `prompt_toolkit` + `Rich` terminal UI (TUI) and/or a local-token-gated Web/Desktop GUI driving runs, forks, and `askFirst` approvals over `127.0.0.1`.
 
 ---
 
