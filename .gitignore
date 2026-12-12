@@ -18,3 +18,4 @@ exports/
 .env
 .idea/
 docs/
+AGENTS.md
