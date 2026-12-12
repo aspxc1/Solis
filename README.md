@@ -2,12 +2,6 @@
 
 A hardened Docker coding-agent runtime, SQLite WAL trace store (supporting offline playback, re-execution divergence checks, and execution forking), and local read-only trace viewer built from scratch in Python 3.12+ and Docker (v1), with an anti-cheat fresh-container grader and `pass@1` / oracle `pass@k` evaluation lab planned on top in v2.0.
 
-## Documentation & Specs
-
-- [Architecture & Milestone Plan](docs/ARCHITECTURE_PLAN.md)
-- [Threat Model](docs/THREAT_MODEL.md)
-- [Design Decisions & Probe Log](docs/DECISIONS.md)
-
 ## Repository Overview
 
 - `src/agent_harness/types.py`: Pydantic v2 schemas for agent runs, steps, tool calls, circuit-breaker verdicts, snapshots, and evaluation telemetry.

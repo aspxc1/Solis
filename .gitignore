@@ -17,3 +17,4 @@ exports/
 *.bundle.json
 .env
 .idea/
+docs/
