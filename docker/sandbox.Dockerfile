@@ -1,6 +1,9 @@
-FROM python:3.12-slim
+FROM python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
 
-RUN pip install --no-cache-dir "pytest>=8.3" \
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONHASHSEED=0
+
+RUN pip install --no-cache-dir "pytest==9.2.0" \
     && groupadd --gid 1000 sandbox \
     && useradd --uid 1000 --gid 1000 --create-home --shell /bin/sh sandbox \
     && mkdir -p /workspace \
