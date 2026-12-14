@@ -256,3 +256,17 @@ def test_validate_enforces_total_expanded_size_limit() -> None:
             archive,
             limits=ArchiveLimits(max_file_bytes=50, max_total_bytes=100),
         )
+
+
+def test_validate_rejects_gzip_decompression_bomb() -> None:
+    bomb = _build_tar(
+        [("bomb.bin", tarfile.REGTYPE, 0o644, b"\x00" * (2 * 1024 * 1024), None)],
+        compress=True,
+    )
+    # Compressed payload is only a few KB on the wire but expands to >2 MB.
+    assert len(bomb) < 10_000
+    with pytest.raises(UnsafeArchiveError):
+        validate_tar_archive(
+            bomb,
+            limits=ArchiveLimits(max_file_bytes=200_000, max_total_bytes=200_000),
+        )

@@ -1,9 +1,11 @@
 """Pure workspace path and in-memory tar archive safety validators."""
 
+import gzip
 import io
 import tarfile
 from dataclasses import dataclass
 from pathlib import PurePosixPath
+from typing import BinaryIO, cast
 
 
 class UnsafePathError(ValueError):
@@ -33,6 +35,24 @@ class ValidatedTarEntry:
     mode: int
 
 
+class _BoundedReadStream:
+    """Byte-counting stream wrapper to abort gzip/tar decompression bombs early."""
+
+    def __init__(self, raw: BinaryIO, max_bytes: int) -> None:
+        self._raw = raw
+        self._max_bytes = max_bytes
+        self._read_bytes = 0
+
+    def read(self, size: int = -1) -> bytes:
+        chunk = self._raw.read(size)
+        self._read_bytes += len(chunk)
+        if self._read_bytes > self._max_bytes:
+            raise UnsafeArchiveError(
+                f"Archive decompressed stream exceeded {self._max_bytes} bytes"
+            )
+        return chunk
+
+
 def normalize_workspace_path(raw_path: str, *, allow_root: bool = False) -> str:
 
     if not raw_path.strip():
@@ -56,38 +76,25 @@ def normalize_workspace_path(raw_path: str, *, allow_root: bool = False) -> str:
     return str(path)
 
 
-def validate_tar_archive(
-    archive_bytes: bytes,
+def _validate_tar_stream(
+    tf: tarfile.TarFile,
     *,
-    strip_prefix: str | None = None,
-    limits: ArchiveLimits | None = None,
+    normalized_prefix: str | None,
+    limits: ArchiveLimits,
 ) -> list[ValidatedTarEntry]:
-    """Validate an untrusted tar (or tar.gz) archive in memory and return its entries."""
-    effective_limits = limits if limits is not None else ArchiveLimits()
-
-    normalized_prefix: str | None = None
-    if strip_prefix is not None:
-        try:
-            normalized_prefix = normalize_workspace_path(strip_prefix)
-        except UnsafePathError as exc:
-            raise UnsafeArchiveError(f"Unsafe strip_prefix: {strip_prefix!r}") from exc
-
-    try:
-        with tarfile.open(fileobj=io.BytesIO(archive_bytes), mode="r:*") as tf:
-            members = tf.getmembers()
-    except (tarfile.TarError, EOFError, OSError) as exc:
-        raise UnsafeArchiveError(f"Invalid or corrupt tar archive: {exc}") from exc
-
-    if len(members) > effective_limits.max_members:
-        raise UnsafeArchiveError(
-            f"Archive has {len(members)} members, exceeding limit {effective_limits.max_members}"
-        )
-
+    """Stream tar headers incrementally without buffering all TarInfo records in RAM."""
     entries: list[ValidatedTarEntry] = []
     seen: set[str] = set()
+    member_count = 0
     total_bytes = 0
 
-    for member in members:
+    for member in tf:
+        member_count += 1
+        if member_count > limits.max_members:
+            raise UnsafeArchiveError(
+                f"Archive exceeds member limit {limits.max_members}"
+            )
+
         if not (member.isreg() or member.isdir()):
             raise UnsafeArchiveError(
                 f"Unsupported tar member type for {member.name!r}; "
@@ -127,16 +134,16 @@ def validate_tar_archive(
             raise UnsafeArchiveError(f"Negative member size for {rel_path!r}: {member.size}")
 
         if member.isreg():
-            if member.size > effective_limits.max_file_bytes:
+            if member.size > limits.max_file_bytes:
                 raise UnsafeArchiveError(
                     f"File {rel_path!r} ({member.size} bytes) exceeds limit "
-                    f"{effective_limits.max_file_bytes}"
+                    f"{limits.max_file_bytes}"
                 )
             total_bytes += member.size
-            if total_bytes > effective_limits.max_total_bytes:
+            if total_bytes > limits.max_total_bytes:
                 raise UnsafeArchiveError(
                     f"Archive expanded size ({total_bytes} bytes) exceeds limit "
-                    f"{effective_limits.max_total_bytes}"
+                    f"{limits.max_total_bytes}"
                 )
             size = member.size
         else:
@@ -152,3 +159,45 @@ def validate_tar_archive(
         )
 
     return entries
+
+
+def validate_tar_archive(
+    archive_bytes: bytes,
+    *,
+    strip_prefix: str | None = None,
+    limits: ArchiveLimits | None = None,
+) -> list[ValidatedTarEntry]:
+    """Validate an untrusted tar (or tar.gz) archive via bounded streaming in memory."""
+    if not archive_bytes:
+        raise UnsafeArchiveError("Archive is empty")
+
+    effective_limits = limits if limits is not None else ArchiveLimits()
+
+    normalized_prefix: str | None = None
+    if strip_prefix is not None:
+        try:
+            normalized_prefix = normalize_workspace_path(strip_prefix)
+        except UnsafePathError as exc:
+            raise UnsafeArchiveError(f"Unsafe strip_prefix: {strip_prefix!r}") from exc
+
+    # Include space for 512-byte headers + 512-byte sector padding per allowed member + EOF blocks.
+    max_stream_bytes = (
+        effective_limits.max_total_bytes + effective_limits.max_members * 1024 + 65_536
+    )
+
+    try:
+        if archive_bytes[:2] == b"\x1f\x8b":
+            with gzip.GzipFile(fileobj=io.BytesIO(archive_bytes), mode="rb") as gz:
+                bounded = _BoundedReadStream(cast(BinaryIO, gz), max_stream_bytes)
+                with tarfile.open(fileobj=cast(BinaryIO, bounded), mode="r|") as tf:
+                    return _validate_tar_stream(
+                        tf, normalized_prefix=normalized_prefix, limits=effective_limits
+                    )
+        with tarfile.open(fileobj=io.BytesIO(archive_bytes), mode="r|") as tf:
+            return _validate_tar_stream(
+                tf, normalized_prefix=normalized_prefix, limits=effective_limits
+            )
+    except UnsafeArchiveError:
+        raise
+    except (tarfile.TarError, EOFError, OSError) as exc:
+        raise UnsafeArchiveError(f"Invalid or corrupt tar archive: {exc}") from exc
