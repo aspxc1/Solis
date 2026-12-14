@@ -1,0 +1,354 @@
+from __future__ import annotations
+
+import uuid
+
+import docker
+import pytest
+
+from agent_harness.runtime.paths import UnsafeArchiveError, UnsafePathError
+from agent_harness.runtime.sandbox import (
+    MANAGED_LABEL_KEY,
+    RUN_ID_LABEL_KEY,
+    DockerSandbox,
+    InMemoryFakeSandbox,
+    SandboxError,
+    SandboxNotStartedError,
+    format_numbered_lines,
+    prune_orphans,
+)
+from agent_harness.types import ExecResult
+
+
+@pytest.mark.parametrize(
+    ("content", "start_line", "end_line", "expected"),
+    [
+        ("", None, None, ""),
+        ("", 1, 5, ""),
+        ("alpha\nbeta\ngamma", None, None, "1: alpha\n2: beta\n3: gamma"),
+        ("alpha\nbeta\ngamma\ndelta", 2, 3, "2: beta\n3: gamma"),
+        ("alpha\nbeta\ngamma", 2, 100, "2: beta\n3: gamma"),
+        ("alpha\nbeta", 5, 10, ""),
+    ],
+)
+def test_format_numbered_lines(
+    content: str,
+    start_line: int | None,
+    end_line: int | None,
+    expected: str,
+) -> None:
+    assert (
+        format_numbered_lines(content, start_line=start_line, end_line=end_line)
+        == expected
+    )
+
+
+@pytest.mark.parametrize(
+    ("start_line", "end_line"),
+    [
+        (0, None),
+        (-1, None),
+        (None, 0),
+        (3, 2),
+    ],
+)
+def test_format_numbered_lines_invalid_bounds(
+    start_line: int | None,
+    end_line: int | None,
+) -> None:
+    with pytest.raises(ValueError):
+        format_numbered_lines("a\nb\nc", start_line=start_line, end_line=end_line)
+
+
+def test_fake_sandbox_requires_start() -> None:
+    sb = InMemoryFakeSandbox(initial_files={"a.py": b"print(1)\n"})
+
+    for call in (
+        lambda: sb.seed_files({"b.py": b"x"}),
+        lambda: sb.export_files(),
+        lambda: sb.read_file("a.py"),
+        lambda: sb.write_file("a.py", "y"),
+        lambda: sb.list_files("."),
+        lambda: sb.exec(["pytest"]),
+    ):
+        with pytest.raises(SandboxNotStartedError):
+            call()
+
+    sb.start()
+    sb.close()
+    sb.close()
+
+    with pytest.raises(SandboxNotStartedError):
+        sb.read_file("a.py")
+
+
+def test_fake_sandbox_file_lifecycle() -> None:
+    with InMemoryFakeSandbox(initial_files={"./src/app.py": b"a = 1\nb = 2\n"}) as sb:
+        assert sb.image_id == "fake-sandbox:test"
+        assert sb.list_files(".") == ["src/app.py"]
+        assert sb.read_file("src/app.py") == "1: a = 1\n2: b = 2"
+        assert sb.read_file("src/app.py", start_line=2, end_line=2) == "2: b = 2"
+
+        sb.seed_files({"tests/test_app.py": b"def test_ok(): assert True\n"})
+        sb.write_file("src/app.py", "a = 10\nb = 20\n")
+
+        assert sb.list_files(".") == ["src/app.py", "tests/test_app.py"]
+        assert sb.list_files("src") == ["src/app.py"]
+
+        exported = sb.export_files()
+        assert exported == {
+            "src/app.py": b"a = 10\nb = 20\n",
+            "tests/test_app.py": b"def test_ok(): assert True\n",
+        }
+        exported["src/app.py"] = b"mutated"
+        assert sb.read_file("src/app.py", start_line=1, end_line=1) == "1: a = 10"
+
+        with pytest.raises(FileNotFoundError):
+            sb.read_file("missing.py")
+
+
+@pytest.mark.parametrize(
+    "bad_path",
+    [
+        "../escape.py",
+        "/etc/passwd",
+        "-rf",
+        "src\\bad.py",
+    ],
+)
+def test_fake_sandbox_rejects_unsafe_paths(bad_path: str) -> None:
+    with InMemoryFakeSandbox() as sb:
+        with pytest.raises(UnsafePathError):
+            sb.read_file(bad_path)
+        with pytest.raises(UnsafePathError):
+            sb.write_file(bad_path, "evil")
+        with pytest.raises(UnsafePathError):
+            sb.list_files(bad_path)
+        with pytest.raises(UnsafePathError):
+            sb.seed_files({bad_path: b"evil"})
+
+
+def test_fake_sandbox_exec_queue_and_handler() -> None:
+    queued = ExecResult(exit_code=1, stdout="1 failed\n")
+    with InMemoryFakeSandbox(exec_results=[queued]) as sb:
+        with pytest.raises(ValueError):
+            sb.exec([])
+
+        res = sb.exec(["python", "-m", "pytest"])
+        assert res == queued
+        assert sb.exec_history == [["python", "-m", "pytest"]]
+
+        with pytest.raises(SandboxError):
+            sb.exec(["python", "-m", "pytest"])
+
+    with InMemoryFakeSandbox(
+        exec_handler=lambda argv, timeout_s: ExecResult(
+            exit_code=0,
+            stdout=f"{' '.join(argv)}@{timeout_s}",
+        )
+    ) as sb:
+        handled = sb.exec(["echo", "hi"], timeout_s=5.0)
+        assert handled.stdout == "echo hi@5.0"
+        assert sb.exec_history == [["echo", "hi"]]
+
+
+@pytest.mark.docker
+def test_docker_sandbox_lifecycle_and_uid1000_editability() -> None:
+    run_id = f"test-life-{uuid.uuid4().hex[:8]}"
+    docker_client = docker.from_env()
+    try:
+        with DockerSandbox(run_id=run_id, client=docker_client) as sb:
+            assert sb.image_id is not None
+            assert sb.image_id.startswith("sha256:")
+
+            sb.seed_files({"src/app.py": b"x = 1\ny = 2\n"})
+            assert sb.read_file("src/app.py") == "1: x = 1\n2: y = 2"
+            assert sb.read_file("src/app.py", start_line=2, end_line=2) == "2: y = 2"
+
+            sb.write_file("src/app.py", "x = 10\ny = 20\n")
+            res = sb.exec(
+                [
+                    "python",
+                    "-c",
+                    "p='/workspace/src/app.py'\n"
+                    "open(p, 'a', encoding='utf-8').write('z = 30\\n')",
+                ]
+            )
+            assert res.exit_code == 0, res.stderr
+
+            assert sb.list_files(".") == ["src/app.py"]
+            exported = sb.export_files()
+            assert exported == {"src/app.py": b"x = 10\ny = 20\nz = 30\n"}
+
+        assert (
+            docker_client.containers.list(
+                all=True, filters={"label": f"{RUN_ID_LABEL_KEY}={run_id}"}
+            )
+            == []
+        )
+        assert (
+            docker_client.volumes.list(filters={"label": f"{RUN_ID_LABEL_KEY}={run_id}"})
+            == []
+        )
+    finally:
+        prune_orphans(docker_client, run_id=run_id)
+
+
+@pytest.mark.docker
+def test_docker_sandbox_hardening_invariants() -> None:
+    run_id = f"test-sec-{uuid.uuid4().hex[:8]}"
+    docker_client = docker.from_env()
+    try:
+        with DockerSandbox(run_id=run_id, client=docker_client) as sb:
+            uid_res = sb.exec(["python", "-c", "import os; print(os.getuid(), os.getgid())"])
+            assert uid_res.exit_code == 0
+            assert uid_res.stdout.strip() == "1000 1000"
+
+            for target in ("/usr/evil.txt", "/home/sandbox/evil.txt"):
+                ro_res = sb.exec(
+                    ["python", "-c", f"open({target!r}, 'w').write('x')"]
+                )
+                assert ro_res.exit_code != 0
+
+            tmp_script = sb.exec(
+                [
+                    "python",
+                    "-c",
+                    "import os; p='/tmp/probe.sh'; "
+                    "open(p, 'w').write('#!/bin/sh\\necho hi\\n'); os.chmod(p, 0o755)",
+                ]
+            )
+            assert tmp_script.exit_code == 0
+            exec_tmp = sb.exec(["/tmp/probe.sh"])
+            assert exec_tmp.exit_code != 0
+
+            net_res = sb.exec(
+                [
+                    "python",
+                    "-c",
+                    "import socket; s=socket.create_connection(('1.1.1.1', 80), timeout=1)",
+                ]
+            )
+            assert net_res.exit_code != 0
+
+            containers = docker_client.containers.list(
+                all=True, filters={"label": f"{RUN_ID_LABEL_KEY}={run_id}"}
+            )
+            assert len(containers) == 1
+            attrs = containers[0].attrs
+            host_cfg = attrs["HostConfig"]
+            assert host_cfg["Init"] is True
+            assert host_cfg["NetworkMode"] == "none"
+            assert host_cfg["ReadonlyRootfs"] is True
+            assert not host_cfg.get("Binds")
+            assert attrs["Config"]["Labels"][MANAGED_LABEL_KEY] == "true"
+            assert attrs["Config"]["Labels"][RUN_ID_LABEL_KEY] == run_id
+
+            volumes = docker_client.volumes.list(
+                filters={"label": f"{RUN_ID_LABEL_KEY}={run_id}"}
+            )
+            assert len(volumes) == 1
+            vol_labels = volumes[0].attrs["Labels"]
+            assert vol_labels[MANAGED_LABEL_KEY] == "true"
+            assert vol_labels[RUN_ID_LABEL_KEY] == run_id
+    finally:
+        prune_orphans(docker_client, run_id=run_id)
+
+
+@pytest.mark.docker
+def test_docker_sandbox_refuses_symlinks() -> None:
+    run_id = f"test-sym-{uuid.uuid4().hex[:8]}"
+    docker_client = docker.from_env()
+    try:
+        with DockerSandbox(run_id=run_id, client=docker_client) as sb:
+            plant = sb.exec(
+                [
+                    "python",
+                    "-c",
+                    "import os; "
+                    "os.symlink('/etc/passwd', '/workspace/leak.txt'); "
+                    "os.symlink('/tmp', '/workspace/linkdir'); "
+                    "os.symlink('/workspace', '/workspace/loop')",
+                ]
+            )
+            assert plant.exit_code == 0
+
+            with pytest.raises(UnsafePathError):
+                sb.read_file("leak.txt")
+            with pytest.raises(UnsafePathError):
+                sb.write_file("linkdir/pwn.py", "bad")
+            with pytest.raises(UnsafePathError):
+                sb.list_files("linkdir")
+
+            check_tmp = sb.exec(
+                ["python", "-c", "import os; print(os.path.exists('/tmp/pwn.py'))"]
+            )
+            assert check_tmp.exit_code == 0
+            assert check_tmp.stdout.strip() == "False"
+
+            assert sb.list_files(".") == []
+            with pytest.raises(UnsafeArchiveError):
+                sb.export_files()
+    finally:
+        prune_orphans(docker_client, run_id=run_id)
+
+
+@pytest.mark.docker
+def test_docker_sandbox_soft_timeout_keeps_container_alive() -> None:
+    run_id = f"test-to-{uuid.uuid4().hex[:8]}"
+    docker_client = docker.from_env()
+    try:
+        with DockerSandbox(run_id=run_id, client=docker_client) as sb:
+            res = sb.exec(["python", "-c", "import time; time.sleep(30)"], timeout_s=1.0)
+            assert res.timed_out is True
+            assert res.exit_code == 124
+            assert res.duration_ms < 5_000
+
+            after = sb.exec(["python", "-c", "print('still alive')"])
+            assert after.exit_code == 0
+            assert after.stdout.strip() == "still alive"
+    finally:
+        prune_orphans(docker_client, run_id=run_id)
+
+
+@pytest.mark.docker
+def test_prune_orphans_removes_leaked_container_and_volume() -> None:
+    run_id = f"test-prune-{uuid.uuid4().hex[:8]}"
+    docker_client = docker.from_env()
+    sb = DockerSandbox(run_id=run_id, client=docker_client)
+    try:
+        sb.start()
+        assert (
+            len(
+                docker_client.containers.list(
+                    all=True, filters={"label": f"{RUN_ID_LABEL_KEY}={run_id}"}
+                )
+            )
+            == 1
+        )
+        assert (
+            len(
+                docker_client.volumes.list(
+                    filters={"label": f"{RUN_ID_LABEL_KEY}={run_id}"}
+                )
+            )
+            == 1
+        )
+
+        removed_containers, removed_volumes = prune_orphans(
+            docker_client, run_id=run_id
+        )
+        assert (removed_containers, removed_volumes) == (1, 1)
+        assert (
+            docker_client.containers.list(
+                all=True, filters={"label": f"{RUN_ID_LABEL_KEY}={run_id}"}
+            )
+            == []
+        )
+        assert (
+            docker_client.volumes.list(
+                filters={"label": f"{RUN_ID_LABEL_KEY}={run_id}"}
+            )
+            == []
+        )
+    finally:
+        prune_orphans(docker_client, run_id=run_id)
