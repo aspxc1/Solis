@@ -90,8 +90,9 @@ def test_breaker_verdict_consistency_validator() -> None:
 
 
 def test_token_usage_and_eval_result_validation() -> None:
-    usage = TokenUsage(prompt_tokens=120, completion_tokens=30)
+    usage = TokenUsage(prompt_tokens=120, completion_tokens=30, cached_prompt_tokens=64)
     assert usage.total_tokens == 150
+    assert usage.cached_prompt_tokens == 64
 
     with pytest.raises(ValidationError):
         TokenUsage(prompt_tokens=-1, completion_tokens=0)
@@ -117,6 +118,7 @@ def test_full_run_and_step_json_round_trip() -> None:
         run_id="run-01",
         task_id="01_lru_cache_eviction",
         model="gpt-4o-mini",
+        image_id="sha256:" + VALID_SHA,
         system_prompt="Fix the bug.",
         status=RunStatus.COMPLETED,
         total_tokens=42,
@@ -151,6 +153,16 @@ def test_full_run_and_step_json_round_trip() -> None:
 def test_remaining_schemas_reject_extra_fields() -> None:
     with pytest.raises(ValidationError):
         ExecResult(exit_code=0, unexpected="boom")  # type: ignore[call-arg]
+
+    exec_oom = ExecResult(
+        exit_code=137,
+        oom_killed=True,
+        stdout_truncated=True,
+        stderr_truncated=False,
+    )
+    assert exec_oom.oom_killed and exec_oom.stdout_truncated
+
+    assert BreakerReason.CONTEXT_OVERFLOW == "context_overflow"
 
     cfg = BreakerConfig()
     assert cfg.max_steps == 15
@@ -191,6 +203,8 @@ def test_remaining_schemas_reject_extra_fields() -> None:
         description="Read a file",
         parameters={"type": "object", "properties": {"path": {"type": "string"}}},
     )
-    resp = LLMResponse(content="Done", model="mock")
+    resp = LLMResponse(content="Done", model="mock", finish_reason="length", usage=None)
     assert tool_def.name == "read_file"
     assert resp.content == "Done"
+    assert resp.finish_reason == "length"
+    assert resp.usage is None

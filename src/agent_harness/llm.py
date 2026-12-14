@@ -45,6 +45,8 @@ class LLMClient(Protocol):
         *,
         model: str | None = None,
         temperature: float = 0.0,
+        max_completion_tokens: int | None = None,
+        parallel_tool_calls: bool | None = None,
     ) -> LLMResponse:
         """Request a single completion turn from the model."""
         ...
@@ -58,6 +60,8 @@ class CallRecord:
     tools: list[ToolDefinition] | None
     model: str | None
     temperature: float
+    max_completion_tokens: int | None = None
+    parallel_tool_calls: bool | None = None
 
 
 class ScriptedMockLLMClient:
@@ -81,6 +85,8 @@ class ScriptedMockLLMClient:
         *,
         model: str | None = None,
         temperature: float = 0.0,
+        max_completion_tokens: int | None = None,
+        parallel_tool_calls: bool | None = None,
     ) -> LLMResponse:
         self.calls.append(
             CallRecord(
@@ -88,6 +94,8 @@ class ScriptedMockLLMClient:
                 tools=[t.model_copy(deep=True) for t in tools] if tools is not None else None,
                 model=model,
                 temperature=temperature,
+                max_completion_tokens=max_completion_tokens,
+                parallel_tool_calls=parallel_tool_calls,
             )
         )
         if self._cursor >= len(self._responses):
@@ -205,17 +213,22 @@ def _parse_completion(completion: ChatCompletion, latency_ms: float) -> LLMRespo
             )
         )
 
-    usage = TokenUsage()
+    usage: TokenUsage | None = None
     if completion.usage is not None:
+        details = completion.usage.prompt_tokens_details
+        cached_raw = details.cached_tokens if details is not None else None
+        cached_tokens = max(0, cached_raw) if isinstance(cached_raw, int) else 0
         usage = TokenUsage(
             prompt_tokens=max(0, completion.usage.prompt_tokens),
             completion_tokens=max(0, completion.usage.completion_tokens),
+            cached_prompt_tokens=cached_tokens,
         )
 
     return LLMResponse(
         content=message.content,
         tool_calls=parsed_calls,
         usage=usage,
+        finish_reason=completion.choices[0].finish_reason,
         latency_ms=latency_ms,
         model=completion.model,
         raw_tool_call_errors=tool_errors,
@@ -232,13 +245,20 @@ class OpenAICompatibleClient:
         api_key: str | None = None,
         base_url: str | None = None,
         timeout: float = 60.0,
+        max_retries: int = 0,
         client: OpenAI | None = None,
     ) -> None:
         self.default_model = model
+        self.max_retries = max_retries
         self._client = (
             client
             if client is not None
-            else OpenAI(api_key=api_key, base_url=base_url, timeout=timeout)
+            else OpenAI(
+                api_key=api_key,
+                base_url=base_url,
+                timeout=timeout,
+                max_retries=max_retries,
+            )
         )
 
     def complete(
@@ -248,6 +268,8 @@ class OpenAICompatibleClient:
         *,
         model: str | None = None,
         temperature: float = 0.0,
+        max_completion_tokens: int | None = None,
+        parallel_tool_calls: bool | None = None,
     ) -> LLMResponse:
         resolved_model = model or self.default_model
         wire_messages = _serialize_messages(messages)
@@ -259,6 +281,12 @@ class OpenAICompatibleClient:
             messages=wire_messages,
             tools=wire_tools,
             temperature=temperature,
+            max_completion_tokens=(
+                max_completion_tokens if max_completion_tokens is not None else omit
+            ),
+            parallel_tool_calls=(
+                parallel_tool_calls if parallel_tool_calls is not None else omit
+            ),
         )
         latency_ms = (time.perf_counter() - started) * 1000.0
         return _parse_completion(completion, latency_ms)
@@ -288,10 +316,14 @@ class DiskCachedLLMClient:
         tools: Sequence[ToolDefinition] | None,
         model: str | None,
         temperature: float,
+        max_completion_tokens: int | None = None,
+        parallel_tool_calls: bool | None = None,
     ) -> str:
         payload = {
             "model": model if model is not None else self._default_model,
             "temperature": temperature,
+            "max_completion_tokens": max_completion_tokens,
+            "parallel_tool_calls": parallel_tool_calls,
             "messages": [msg.model_dump(mode="json") for msg in messages],
             "tools": [tool.model_dump(mode="json") for tool in tools] if tools else [],
         }
@@ -305,15 +337,31 @@ class DiskCachedLLMClient:
         *,
         model: str | None = None,
         temperature: float = 0.0,
+        max_completion_tokens: int | None = None,
+        parallel_tool_calls: bool | None = None,
     ) -> LLMResponse:
-        digest = self._cache_key(messages, tools, model, temperature)
+        digest = self._cache_key(
+            messages,
+            tools,
+            model,
+            temperature,
+            max_completion_tokens,
+            parallel_tool_calls,
+        )
         cache_path = self._cache_dir / f"{digest}.json"
         if cache_path.exists():
             self.hits += 1
             return LLMResponse.model_validate_json(cache_path.read_text(encoding="utf-8"))
 
         self.misses += 1
-        response = self._inner.complete(messages, tools, model=model, temperature=temperature)
+        response = self._inner.complete(
+            messages,
+            tools,
+            model=model,
+            temperature=temperature,
+            max_completion_tokens=max_completion_tokens,
+            parallel_tool_calls=parallel_tool_calls,
+        )
         serialized = response.model_dump_json(indent=2)
 
         fd, tmp_name = tempfile.mkstemp(prefix=f"{digest}.", suffix=".tmp", dir=self._cache_dir)

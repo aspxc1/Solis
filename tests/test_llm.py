@@ -97,11 +97,32 @@ def test_disk_cached_llm_client_hits_and_misses_on_real_filesystem(tmp_path: Pat
     assert cold_loader.hits == 1
     assert cold_loader.misses == 0
 
-    # Changing temperature creates a new cache key and triggers a miss.
+    # Changing temperature or sampling/tool settings creates new cache keys.
     out2 = cached.complete(_sample_messages(), _sample_tools(), model="test-model", temperature=0.5)
     assert out2.content == "second answer"
     assert cached.misses == 2
     assert len(list(tmp_path.glob("*.json"))) == 2
+
+    inner_params = ScriptedMockLLMClient([r1, r2], default_model="test-model")
+    cached_params = DiskCachedLLMClient(inner_params, tmp_path)
+    cached_params.complete(
+        _sample_messages(),
+        _sample_tools(),
+        model="test-model",
+        temperature=0.0,
+        max_completion_tokens=256,
+        parallel_tool_calls=False,
+    )
+    cached_params.complete(
+        _sample_messages(),
+        _sample_tools(),
+        model="test-model",
+        temperature=0.0,
+        max_completion_tokens=512,
+        parallel_tool_calls=False,
+    )
+    assert cached_params.misses == 2
+    assert len(list(tmp_path.glob("*.json"))) == 4
 
 
 def test_serialize_messages_and_tools_wire_format() -> None:
@@ -144,7 +165,12 @@ def test_parse_completion_valid_and_malformed_tool_json() -> None:
             "created": 1700000000,
             "model": "gpt-4o-mini",
             "object": "chat.completion",
-            "usage": {"prompt_tokens": 33, "completion_tokens": 12, "total_tokens": 45},
+            "usage": {
+                "prompt_tokens": 33,
+                "completion_tokens": 12,
+                "total_tokens": 45,
+                "prompt_tokens_details": {"cached_tokens": 16},
+            },
             "choices": [
                 {
                     "index": 0,
@@ -186,8 +212,11 @@ def test_parse_completion_valid_and_malformed_tool_json() -> None:
 
     parsed = _parse_completion(completion, latency_ms=42.0)
     assert parsed.model == "gpt-4o-mini"
+    assert parsed.finish_reason == "tool_calls"
+    assert parsed.usage is not None
     assert parsed.usage.prompt_tokens == 33
     assert parsed.usage.completion_tokens == 12
+    assert parsed.usage.cached_prompt_tokens == 16
     assert len(parsed.tool_calls) == 1
     assert parsed.tool_calls[0].id == "call-ok"
     assert parsed.tool_calls[0].arguments == {"path": "app.py"}
@@ -207,6 +236,26 @@ def test_parse_completion_valid_and_malformed_tool_json() -> None:
     with pytest.raises(ValueError, match="no choices"):
         _parse_completion(empty_choices, latency_ms=1.0)
 
+    no_usage = ChatCompletion.model_validate(
+        {
+            "id": "chatcmpl-nousage",
+            "created": 1700000000,
+            "model": "gpt-4o-mini",
+            "object": "chat.completion",
+            "usage": None,
+            "choices": [
+                {
+                    "index": 0,
+                    "finish_reason": "length",
+                    "message": {"role": "assistant", "content": "partial"},
+                }
+            ],
+        }
+    )
+    parsed_no_usage = _parse_completion(no_usage, latency_ms=5.0)
+    assert parsed_no_usage.usage is None
+    assert parsed_no_usage.finish_reason == "length"
+
 
 def test_openai_compatible_client_instantiation() -> None:
     client = OpenAICompatibleClient(
@@ -216,3 +265,5 @@ def test_openai_compatible_client_instantiation() -> None:
         timeout=15.0,
     )
     assert client.default_model == "llama3.2"
+    assert client.max_retries == 0
+    assert client._client.max_retries == 0

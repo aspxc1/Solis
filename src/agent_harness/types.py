@@ -44,6 +44,7 @@ class BreakerReason(StrEnum):
     EXACT_DUPLICATE_LOOP = "exact_duplicate_loop"
     OSCILLATION_LOOP = "oscillation_loop"
     CONSECUTIVE_TOOL_ERRORS = "consecutive_tool_errors"
+    CONTEXT_OVERFLOW = "context_overflow"
 
 
 class FailureCategory(StrEnum):
@@ -75,6 +76,9 @@ class ExecResult(_StrictModel):
     stdout: str = ""
     stderr: str = ""
     timed_out: bool = False
+    oom_killed: bool = False
+    stdout_truncated: bool = False
+    stderr_truncated: bool = False
     duration_ms: float = Field(default=0.0, ge=0.0)
 
 
@@ -143,6 +147,7 @@ class TokenUsage(_StrictModel):
 
     prompt_tokens: int = Field(default=0, ge=0)
     completion_tokens: int = Field(default=0, ge=0)
+    cached_prompt_tokens: int = Field(default=0, ge=0)
 
     @property
     def total_tokens(self) -> int:
@@ -155,7 +160,8 @@ class LLMResponse(_StrictModel):
 
     content: str | None = None
     tool_calls: list[ToolCall] = Field(default_factory=list)
-    usage: TokenUsage = Field(default_factory=TokenUsage)
+    usage: TokenUsage | None = None
+    finish_reason: str | None = None
     latency_ms: float = Field(default=0.0, ge=0.0)
     model: str = ""
     raw_tool_call_errors: list[str] = Field(default_factory=list)
@@ -195,6 +201,7 @@ class RunRecord(_StrictModel):
     run_id: str = Field(min_length=1)
     task_id: str = Field(min_length=1)
     model: str = Field(min_length=1)
+    image_id: str | None = None
     system_prompt: str
     temperature: float = Field(default=0.0, ge=0.0, le=2.0)
     status: RunStatus = RunStatus.RUNNING
@@ -208,7 +215,12 @@ class RunRecord(_StrictModel):
 
 
 class StepRecord(_StrictModel):
-    """Persisted state transition for one step inside an agent run."""
+    """Persisted state transition for one step inside an agent run.
+
+    ``messages`` holds only the delta messages appended during this step; the
+    SQLite trace store persists them as ordered rows rather than duplicating the
+    full conversation prefix on every step.
+    """
 
     run_id: str = Field(min_length=1)
     step_index: int = Field(ge=0)
@@ -231,7 +243,7 @@ class StepRecord(_StrictModel):
 
 
 class ForkOverrides(_StrictModel):
-    """Optional parameter overrides applied when time-travel forking a run."""
+    """Optional parameter overrides applied when forking a run from a checkpoint."""
 
     model: str | None = None
     system_prompt: str | None = None
