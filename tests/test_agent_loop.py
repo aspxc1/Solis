@@ -1,0 +1,284 @@
+from __future__ import annotations
+
+import pytest
+
+from agent_harness.llm import ScriptedMockLLMClient
+from agent_harness.runtime.agent_loop import (
+    AgentLoop,
+    AgentLoopConfig,
+    build_default_registry,
+)
+from agent_harness.runtime.sandbox import InMemoryFakeSandbox
+from agent_harness.types import (
+    BreakerReason,
+    ExecResult,
+    LLMResponse,
+    MessageRole,
+    RunStatus,
+    TokenUsage,
+    ToolCall,
+    ToolResult,
+)
+
+
+def test_default_registry_definitions_and_duplicate_rejection() -> None:
+    registry = build_default_registry()
+    defs = registry.definitions()
+    assert [d.name for d in defs] == [
+        "read_file",
+        "write_file",
+        "list_files",
+        "run_command",
+        "finish",
+    ]
+    assert all(isinstance(d.parameters, dict) and bool(d.parameters) for d in defs)
+
+    first_def = defs[0]
+    args_model = registry._tools[first_def.name].args_model
+    with pytest.raises(ValueError):
+        registry.register(
+            name="read_file",
+            description="duplicate",
+            args_model=args_model,
+            handler=lambda args, sb: "",
+        )
+
+
+@pytest.mark.parametrize(
+    ("tool_name", "arguments", "expected_error_type"),
+    [
+        ("nope", {}, "unknown_tool"),
+        ("read_file", {"path": "a.py", "start_line": 0}, "validation_error"),
+        ("read_file", {"path": "a.py", "extra": 1}, "validation_error"),
+        ("read_file", {"path": "../escape.py"}, "unsafe_path"),
+        ("read_file", {"path": "missing.py"}, "FileNotFoundError"),
+    ],
+)
+def test_tool_registry_error_handling(
+    tool_name: str,
+    arguments: dict[str, object],
+    expected_error_type: str,
+) -> None:
+    registry = build_default_registry()
+    with InMemoryFakeSandbox(initial_files={"a.py": b"x = 1\n"}) as sb:
+        res = registry.execute(ToolCall(id="c1", name=tool_name, arguments=arguments), sb)
+        assert res.tool_call_id == "c1"
+        assert res.tool_name == tool_name
+        assert res.is_error is True
+        assert res.error_type == expected_error_type
+
+
+def test_run_command_nonzero_exit_is_not_tool_error() -> None:
+    registry = build_default_registry()
+    exec_res = ExecResult(exit_code=1, stdout="1 failed\n", stderr="err\n")
+    with InMemoryFakeSandbox(exec_results=[exec_res]) as sb:
+        res = registry.execute(
+            ToolCall(id="c1", name="run_command", arguments={"command": "pytest"}),
+            sb,
+        )
+        assert sb.exec_history == [["/bin/sh", "-c", "pytest"]]
+        assert res.is_error is False
+        assert "1" in res.output
+        assert "1 failed" in res.output
+
+
+def test_agent_loop_happy_path_and_token_accounting() -> None:
+    llm = ScriptedMockLLMClient(
+        responses=[
+            LLMResponse(
+                tool_calls=[ToolCall(id="t1", name="read_file", arguments={"path": "app.py"})],
+                usage=TokenUsage(prompt_tokens=10, completion_tokens=5, cached_prompt_tokens=2),
+            ),
+            LLMResponse(
+                tool_calls=[
+                    ToolCall(id="t2", name="run_command", arguments={"command": "pytest"})
+                ],
+                usage=TokenUsage(prompt_tokens=20, completion_tokens=6, cached_prompt_tokens=4),
+            ),
+            LLMResponse(
+                tool_calls=[
+                    ToolCall(
+                        id="t3",
+                        name="write_file",
+                        arguments={"path": "app.py", "content": "def add(a, b): return a + b\n"},
+                    )
+                ],
+                usage=TokenUsage(prompt_tokens=30, completion_tokens=7, cached_prompt_tokens=6),
+            ),
+            LLMResponse(
+                tool_calls=[
+                    ToolCall(id="t4", name="run_command", arguments={"command": "pytest"})
+                ],
+                usage=TokenUsage(prompt_tokens=40, completion_tokens=8, cached_prompt_tokens=8),
+            ),
+            LLMResponse(
+                tool_calls=[
+                    ToolCall(id="t5", name="finish", arguments={"summary": "Fixed bug"})
+                ],
+                usage=TokenUsage(prompt_tokens=50, completion_tokens=9, cached_prompt_tokens=10),
+            ),
+        ]
+    )
+    sb = InMemoryFakeSandbox(
+        initial_files={"app.py": b"def add(a, b): return a - b\n"},
+        exec_results=[
+            ExecResult(exit_code=1, stdout="FAILED\n"),
+            ExecResult(exit_code=0, stdout="1 passed\n"),
+        ],
+    )
+    with sb:
+        result = AgentLoop(llm=llm, sandbox=sb).run(
+            system_prompt="sys",
+            user_prompt="Fix add()",
+        )
+        assert result.status == RunStatus.COMPLETED
+        assert result.breaker_reason is None
+        assert result.final_summary == "Fixed bug"
+        assert len(result.turns) == 5
+        assert sb.export_files()["app.py"] == b"def add(a, b): return a + b\n"
+        assert all(call.parallel_tool_calls is False for call in llm.calls)
+        assert result.total_prompt_tokens == 150
+        assert result.total_completion_tokens == 35
+        assert result.total_cached_prompt_tokens == 30
+
+
+def test_agent_loop_nudges_on_text_only_until_finish() -> None:
+    llm = ScriptedMockLLMClient(
+        responses=[
+            LLMResponse(content="I am done"),
+            LLMResponse(
+                tool_calls=[
+                    ToolCall(
+                        id="t1",
+                        name="finish",
+                        arguments={"summary": "Actually finished"},
+                    )
+                ]
+            ),
+        ]
+    )
+    with InMemoryFakeSandbox() as sb:
+        result = AgentLoop(llm=llm, sandbox=sb).run(system_prompt="sys", user_prompt="go")
+
+    assert result.status == RunStatus.COMPLETED
+    assert result.final_summary == "Actually finished"
+    assert len(result.turns) == 2
+    assert any(
+        msg.role == MessageRole.USER and msg.content is not None and "finish" in msg.content.lower()
+        for msg in result.messages[2:]
+    )
+
+
+def test_agent_loop_single_tool_per_turn_marks_extra_calls_not_executed() -> None:
+    llm = ScriptedMockLLMClient(
+        responses=[
+            LLMResponse(
+                tool_calls=[
+                    ToolCall(id="c1", name="list_files", arguments={"path": "."}),
+                    ToolCall(id="c2", name="read_file", arguments={"path": "a.py"}),
+                ]
+            ),
+            LLMResponse(
+                tool_calls=[ToolCall(id="c3", name="finish", arguments={"summary": "Done"})]
+            ),
+        ]
+    )
+    with InMemoryFakeSandbox(initial_files={"a.py": b"x = 1\n"}) as sb:
+        result = AgentLoop(llm=llm, sandbox=sb).run(system_prompt="sys", user_prompt="go")
+
+    assert result.status == RunStatus.COMPLETED
+    turn1_results = result.turns[0].tool_results
+    assert len(turn1_results) == 2
+    assert turn1_results[0].tool_call_id == "c1"
+    assert turn1_results[0].is_error is False
+    assert turn1_results[1].tool_call_id == "c2"
+    assert turn1_results[1].is_error is True
+    assert turn1_results[1].error_type == "skipped_parallel_call"
+    assert "not executed" in turn1_results[1].output.lower()
+
+    tool_ids = {m.tool_call_id for m in result.messages if m.role == MessageRole.TOOL}
+    assert {"c1", "c2", "c3"}.issubset(tool_ids)
+
+
+def test_agent_loop_handles_malformed_tool_json_and_output_truncation() -> None:
+    long_content = ("line of text\n" * 40).encode("utf-8")
+    llm = ScriptedMockLLMClient(
+        responses=[
+            LLMResponse(raw_tool_call_errors=["Malformed JSON"], finish_reason="length"),
+            LLMResponse(
+                tool_calls=[ToolCall(id="t1", name="read_file", arguments={"path": "big.txt"})]
+            ),
+            LLMResponse(
+                tool_calls=[ToolCall(id="t2", name="finish", arguments={"summary": "Recovered"})]
+            ),
+        ]
+    )
+    cfg = AgentLoopConfig(max_tool_output_chars=80)
+    with InMemoryFakeSandbox(initial_files={"big.txt": long_content}) as sb:
+        result = AgentLoop(llm=llm, sandbox=sb, config=cfg).run(
+            system_prompt="sys",
+            user_prompt="read big.txt",
+        )
+
+    assert result.status == RunStatus.COMPLETED
+    assert any(
+        msg.role == MessageRole.USER
+        and msg.content is not None
+        and "malformed" in msg.content.lower()
+        for msg in result.messages[2:]
+    )
+    t1_msg = next(m for m in result.messages if m.tool_call_id == "t1")
+    assert t1_msg.content is not None
+    assert "truncated" in t1_msg.content.lower()
+    assert len(t1_msg.content) <= 220
+
+
+def test_agent_loop_post_tool_hook_and_max_steps_breaker() -> None:
+    def hook(call: ToolCall, result: ToolResult, sandbox: object) -> ToolResult:
+        if call.name == "write_file" and not result.is_error:
+            return result.model_copy(update={"output": f"{result.output}\n[diag] ok"})
+        return result
+
+    llm_hook = ScriptedMockLLMClient(
+        responses=[
+            LLMResponse(
+                tool_calls=[
+                    ToolCall(
+                        id="t1",
+                        name="write_file",
+                        arguments={"path": "a.py", "content": "x = 2\n"},
+                    )
+                ]
+            ),
+            LLMResponse(
+                tool_calls=[ToolCall(id="t2", name="finish", arguments={"summary": "ok"})]
+            ),
+        ]
+    )
+    with InMemoryFakeSandbox() as sb:
+        hook_res = AgentLoop(llm=llm_hook, sandbox=sb, post_tool_hook=hook).run(
+            system_prompt="sys",
+            user_prompt="write a.py",
+        )
+    assert hook_res.status == RunStatus.COMPLETED
+    second_call_msgs = llm_hook.calls[1].messages
+    assert any(
+        m.tool_call_id == "t1" and "[diag] ok" in (m.content or "")
+        for m in second_call_msgs
+    )
+
+    llm_loop = ScriptedMockLLMClient(
+        responses=[
+            LLMResponse(tool_calls=[ToolCall(id="s1", name="list_files", arguments={"path": "."})]),
+            LLMResponse(tool_calls=[ToolCall(id="s2", name="list_files", arguments={"path": "."})]),
+        ]
+    )
+    with InMemoryFakeSandbox() as sb:
+        breaker_res = AgentLoop(
+            llm=llm_loop,
+            sandbox=sb,
+            config=AgentLoopConfig(max_steps=2),
+        ).run(system_prompt="sys", user_prompt="loop")
+    assert breaker_res.status == RunStatus.BREAKER_TRIPPED
+    assert breaker_res.breaker_reason == BreakerReason.MAX_STEPS
+    assert len(breaker_res.turns) == 2
