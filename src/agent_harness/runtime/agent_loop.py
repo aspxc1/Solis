@@ -13,6 +13,7 @@ from agent_harness.types import (
     BreakerReason,
     ChatMessage,
     LLMResponse,
+    MessageRole,
     RunStatus,
     ToolCall,
     ToolDefinition,
@@ -75,7 +76,7 @@ class LoopTurn:
 
 @dataclass(frozen=True)
 class AgentLoopConfig:
-    max_steps: int = 15
+    max_steps: int | None = None
     temperature: float = 0.0
     max_completion_tokens: int | None = None
     max_tool_output_chars: int = 16_000
@@ -263,4 +264,156 @@ class AgentLoop:
         self._post_tool_hook = post_tool_hook
 
     def run(self, *, system_prompt: str, user_prompt: str) -> AgentRunResult:
-        raise NotImplementedError
+        registry = self._registry if self._registry is not None else build_default_registry()
+        total_prompt_tokens = 0
+        total_completion_tokens = 0
+        total_cached_prompt_tokens = 0
+        step_index = 0
+        messages: list[ChatMessage] = [
+            ChatMessage(role=MessageRole.SYSTEM, content=system_prompt),
+            ChatMessage(role=MessageRole.USER, content=user_prompt),
+        ]
+        tool_defs = registry.definitions()
+        turns: list[LoopTurn] = []
+        while True:
+            if self._config.max_steps is not None and step_index >= self._config.max_steps:
+                return AgentRunResult(
+                    status=RunStatus.BREAKER_TRIPPED,
+                    breaker_reason=BreakerReason.MAX_STEPS,
+                    final_summary=None,
+                    messages=messages,
+                    turns=turns,
+                    total_prompt_tokens=total_prompt_tokens,
+                    total_completion_tokens=total_completion_tokens,
+                    total_cached_prompt_tokens=total_cached_prompt_tokens,
+                )
+            response = self._llm.complete(
+                messages=messages,
+                tools=tool_defs,
+                model=self._config.model,
+                temperature=self._config.temperature,
+                max_completion_tokens=self._config.max_completion_tokens,
+                parallel_tool_calls=False,
+            )
+            if response.usage is not None:
+                total_prompt_tokens += response.usage.prompt_tokens
+                total_completion_tokens += response.usage.completion_tokens
+                total_cached_prompt_tokens += response.usage.cached_prompt_tokens
+
+            if response.raw_tool_call_errors:
+                messages.append(
+                    ChatMessage(role=MessageRole.ASSISTANT, content=response.content)
+                )
+                turns.append(
+                    LoopTurn(
+                        step_index=step_index,
+                        response=response,
+                        tool_calls=list(response.tool_calls),
+                        tool_results=[],
+                    )
+                )
+                joined_errors = "; ".join(response.raw_tool_call_errors)
+                truncation_note = (
+                    " (output truncated at token limit)"
+                    if response.finish_reason == "length"
+                    else ""
+                )
+                messages.append(
+                    ChatMessage(
+                        role=MessageRole.USER,
+                        content=(
+                            f"Malformed tool call JSON{truncation_note}: "
+                            f"{joined_errors}. Retry with a smaller valid tool call."
+                        ),
+                    )
+                )
+            elif not response.tool_calls:
+                messages.append(
+                    ChatMessage(role=MessageRole.ASSISTANT, content=response.content)
+                )
+                turns.append(
+                    LoopTurn(
+                        step_index=step_index,
+                        response=response,
+                        tool_calls=[],
+                        tool_results=[],
+                    )
+                )
+                messages.append(
+                    ChatMessage(
+                        role=MessageRole.USER,
+                        content=(
+                            "Please invoke a tool to make progress, or call finish "
+                            "explicitly when the task is complete."
+                        ),
+                    )
+                )
+            else:
+                messages.append(
+                    ChatMessage(
+                        role=MessageRole.ASSISTANT,
+                        content=response.content,
+                        tool_calls=list(response.tool_calls),
+                    )
+                )
+                first_call = response.tool_calls[0]
+                first_result = registry.execute(first_call, self._sandbox)
+                if self._post_tool_hook is not None:
+                    first_result = self._post_tool_hook(
+                        first_call, first_result, self._sandbox
+                    )
+                if len(first_result.output) > self._config.max_tool_output_chars:
+                    limit = self._config.max_tool_output_chars
+                    omitted = len(first_result.output) - limit
+                    truncated_output = (
+                        f"{first_result.output[:limit]}\n[truncated {omitted} chars]"
+                    )
+                    first_result = first_result.model_copy(
+                        update={"output": truncated_output}
+                    )
+
+                turn_results: list[ToolResult] = [first_result]
+                for extra_call in response.tool_calls[1:]:
+                    turn_results.append(
+                        ToolResult(
+                            tool_call_id=extra_call.id,
+                            tool_name=extra_call.name,
+                            output=(
+                                "Not executed: only one tool call per turn is allowed."
+                            ),
+                            is_error=True,
+                            error_type="skipped_parallel_call",
+                        )
+                    )
+
+                for result in turn_results:
+                    messages.append(
+                        ChatMessage(
+                            role=MessageRole.TOOL,
+                            content=result.output,
+                            tool_call_id=result.tool_call_id,
+                            name=result.tool_name,
+                        )
+                    )
+                turns.append(
+                    LoopTurn(
+                        step_index=step_index,
+                        response=response,
+                        tool_calls=list(response.tool_calls),
+                        tool_results=turn_results,
+                    )
+                )
+                if first_call.name == "finish" and not first_result.is_error:
+                    return AgentRunResult(
+                        status=RunStatus.COMPLETED,
+                        breaker_reason=None,
+                        final_summary=first_result.output,
+                        messages=messages,
+                        turns=turns,
+                        total_prompt_tokens=total_prompt_tokens,
+                        total_completion_tokens=total_completion_tokens,
+                        total_cached_prompt_tokens=total_cached_prompt_tokens,
+                    )
+
+            step_index += 1
+
