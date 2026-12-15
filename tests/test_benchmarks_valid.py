@@ -1,5 +1,3 @@
-"""Verification tests proving all 12 benchmark tasks fail on starter code and pass on reference."""
-
 from __future__ import annotations
 
 import os
@@ -69,12 +67,10 @@ def test_benchmark_task_starter_fails_and_reference_passes(task_id: str, tmp_pat
         assert (workspace_src / rel_file).is_file()
         assert (reference_dir / rel_file).is_file()
 
-    # Ensure hidden tests and reference solutions never leak into the visible starter workspace.
     assert not (workspace_src / task.hidden_test_file).exists()
     assert not (workspace_src / "reference").exists()
     assert not (workspace_src / "hidden").exists()
 
-    # 1. Starter code must fail visible public tests.
     starter_public_dir = tmp_path / "starter_public"
     shutil.copytree(workspace_src, starter_public_dir)
     pub_proc = _run_pytest(starter_public_dir, task.public_test_file)
@@ -83,7 +79,6 @@ def test_benchmark_task_starter_fails_and_reference_passes(task_id: str, tmp_pat
         f"(exit={pub_proc.returncode}):\n{pub_proc.stdout}\n{pub_proc.stderr}"
     )
 
-    # 2. Starter code must fail hidden holdout tests.
     starter_hidden_dir = tmp_path / "starter_hidden"
     shutil.copytree(workspace_src, starter_hidden_dir)
     shutil.copy2(hidden_test_src, starter_hidden_dir / task.hidden_test_file)
@@ -93,7 +88,6 @@ def test_benchmark_task_starter_fails_and_reference_passes(task_id: str, tmp_pat
         f"(exit={hid_proc.returncode}):\n{hid_proc.stdout}\n{hid_proc.stderr}"
     )
 
-    # 3. Reference solution must pass 100% of both public and hidden tests.
     ref_dir = tmp_path / "reference_eval"
     shutil.copytree(workspace_src, ref_dir)
     shutil.copy2(hidden_test_src, ref_dir / task.hidden_test_file)

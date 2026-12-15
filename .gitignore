@@ -4,7 +4,6 @@ __pycache__/
 .mypy_cache/
 .ruff_cache/
 .runtime_data/
-.llm_cache/
 *.pyc
 *.pyo
 dist/

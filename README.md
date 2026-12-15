@@ -5,8 +5,8 @@ A hardened Docker coding-agent runtime, SQLite WAL trace store (supporting offli
 ## Repository Overview
 
 - `src/agent_harness/types.py`: Pydantic v2 schemas for agent runs, steps, tool calls, circuit-breaker verdicts, snapshots, and evaluation telemetry.
-- `src/agent_harness/llm.py`: Thin OpenAI-compatible wire client, scripted mock client for deterministic tests, and SHA-256 disk response cache (disabled in measured evaluations).
-- `src/agent_harness/runtime/`: Path/archive validators, hardened Docker container sandbox, tool-calling agent loop + `ToolRegistry`, circuit breakers, SQLite WAL trace store, canonical workspace snapshotting, and playback/re-execution/forking engine *(v1 Milestones 1–3)*.
+- `src/agent_harness/llm.py`: Thin OpenAI-compatible wire client and scripted mock client for deterministic tests.
+- `src/agent_harness/runtime/`: Path/archive validators, hardened Docker container sandbox, tool-calling agent loop + `ToolRegistry`, circuit breakers, SQLite WAL trace store, canonical workspace snapshotting, and playback/re-execution/forking engine.
 - `src/agent_harness/evals/`: Fresh-container trusted grader, deterministic trajectory checks, unbiased `pass@1` / oracle `pass@k` estimator, and noise-floor/A-B sweep runner *(planned in v2.0 over the finished v1 runtime)*.
 - `benchmarks/tasks/`: Self-contained Python debugging tasks with starter code, visible `test_public.py`, and hidden `test_hidden.py` holdouts.
 - `docker/sandbox.Dockerfile`: Minimal offline Python + `pytest` container image (`agent-harness-sandbox:latest`).

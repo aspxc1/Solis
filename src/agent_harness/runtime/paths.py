@@ -1,5 +1,3 @@
-"""Pure workspace path and in-memory tar archive safety validators."""
-
 import gzip
 import io
 import tarfile
@@ -9,17 +7,15 @@ from typing import BinaryIO, cast
 
 
 class UnsafePathError(ValueError):
-    """Raised when a workspace path violates normalization or containment rules."""
+    pass
 
 
 class UnsafeArchiveError(ValueError):
-    """Raised when a tar archive violates structural, path, type, or size bounds."""
+    pass
 
 
 @dataclass(frozen=True)
 class ArchiveLimits:
-    """Resource bounds enforced while inspecting untrusted tar archives."""
-
     max_members: int = 1_000
     max_total_bytes: int = 50 * 1024 * 1024
     max_file_bytes: int = 10 * 1024 * 1024
@@ -27,8 +23,6 @@ class ArchiveLimits:
 
 @dataclass(frozen=True)
 class ValidatedTarEntry:
-    """Metadata for a single validated regular file or directory inside a tar archive."""
-
     path: str
     is_dir: bool
     size: int
@@ -36,8 +30,6 @@ class ValidatedTarEntry:
 
 
 class _BoundedReadStream:
-    """Byte-counting stream wrapper to abort gzip/tar decompression bombs early."""
-
     def __init__(self, raw: BinaryIO, max_bytes: int) -> None:
         self._raw = raw
         self._max_bytes = max_bytes
@@ -82,7 +74,6 @@ def _validate_tar_stream(
     normalized_prefix: str | None,
     limits: ArchiveLimits,
 ) -> list[ValidatedTarEntry]:
-    """Stream tar headers incrementally without buffering all TarInfo records in RAM."""
     entries: list[ValidatedTarEntry] = []
     seen: set[str] = set()
     member_count = 0
@@ -167,7 +158,6 @@ def validate_tar_archive(
     strip_prefix: str | None = None,
     limits: ArchiveLimits | None = None,
 ) -> list[ValidatedTarEntry]:
-    """Validate an untrusted tar (or tar.gz) archive via bounded streaming in memory."""
     if not archive_bytes:
         raise UnsafeArchiveError("Archive is empty")
 

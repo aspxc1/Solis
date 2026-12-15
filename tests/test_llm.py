@@ -1,14 +1,9 @@
-"""Tests for thin LLM client layer, scripted player, and disk cache."""
-
 from __future__ import annotations
-
-from pathlib import Path
 
 import pytest
 from openai.types.chat import ChatCompletion
 
 from agent_harness.llm import (
-    DiskCachedLLMClient,
     OpenAICompatibleClient,
     ScriptedMockLLMClient,
     _parse_completion,
@@ -64,65 +59,6 @@ def test_scripted_mock_llm_client_playback_errors_and_exhaustion() -> None:
 
     with pytest.raises(RuntimeError, match="exhausted"):
         client.complete(_sample_messages())
-
-
-def test_disk_cached_llm_client_hits_and_misses_on_real_filesystem(tmp_path: Path) -> None:
-    r1 = LLMResponse(
-        content="first answer",
-        usage=TokenUsage(prompt_tokens=15, completion_tokens=8),
-        model="test-model",
-    )
-    r2 = LLMResponse(
-        content="second answer",
-        usage=TokenUsage(prompt_tokens=20, completion_tokens=9),
-        model="test-model",
-    )
-    inner = ScriptedMockLLMClient([r1, r2], default_model="test-model")
-    cached = DiskCachedLLMClient(inner, tmp_path)
-
-    # First call is a cache miss and writes one JSON artifact to disk.
-    out1 = cached.complete(_sample_messages(), _sample_tools(), model="test-model", temperature=0.0)
-    assert out1.content == "first answer"
-    assert cached.misses == 1
-    assert cached.hits == 0
-    cache_files = list(tmp_path.glob("*.json"))
-    assert len(cache_files) == 1
-
-    # Fresh DiskCachedLLMClient with an empty underlying client proves disk reload works.
-    cold_loader = DiskCachedLLMClient(ScriptedMockLLMClient([]), tmp_path)
-    reloaded = cold_loader.complete(
-        _sample_messages(), _sample_tools(), model="test-model", temperature=0.0
-    )
-    assert reloaded == out1
-    assert cold_loader.hits == 1
-    assert cold_loader.misses == 0
-
-    # Changing temperature or sampling/tool settings creates new cache keys.
-    out2 = cached.complete(_sample_messages(), _sample_tools(), model="test-model", temperature=0.5)
-    assert out2.content == "second answer"
-    assert cached.misses == 2
-    assert len(list(tmp_path.glob("*.json"))) == 2
-
-    inner_params = ScriptedMockLLMClient([r1, r2], default_model="test-model")
-    cached_params = DiskCachedLLMClient(inner_params, tmp_path)
-    cached_params.complete(
-        _sample_messages(),
-        _sample_tools(),
-        model="test-model",
-        temperature=0.0,
-        max_completion_tokens=256,
-        parallel_tool_calls=False,
-    )
-    cached_params.complete(
-        _sample_messages(),
-        _sample_tools(),
-        model="test-model",
-        temperature=0.0,
-        max_completion_tokens=512,
-        parallel_tool_calls=False,
-    )
-    assert cached_params.misses == 2
-    assert len(list(tmp_path.glob("*.json"))) == 4
 
 
 def test_serialize_messages_and_tools_wire_format() -> None:

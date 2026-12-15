@@ -1,5 +1,3 @@
-"""Core Pydantic v2 schemas for the coding agent runtime and evaluation harness."""
-
 from __future__ import annotations
 
 import re
@@ -13,21 +11,16 @@ _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
 def _validate_sha256_hex(value: str) -> str:
-    """Validate that a digest string is 64 lowercase hexadecimal characters."""
     if not _SHA256_RE.fullmatch(value):
         raise ValueError(f"Expected 64-character lowercase hex SHA-256 digest, got {value!r}")
     return value
 
 
 class _StrictModel(BaseModel):
-    """Base schema rejecting unknown fields across runtime boundaries."""
-
     model_config = ConfigDict(extra="forbid")
 
 
 class RunStatus(StrEnum):
-    """Terminal or in-flight status of an agent execution run."""
-
     RUNNING = "running"
     COMPLETED = "completed"
     BREAKER_TRIPPED = "breaker_tripped"
@@ -35,8 +28,6 @@ class RunStatus(StrEnum):
 
 
 class BreakerReason(StrEnum):
-    """Specific reason a circuit breaker halted an agent run."""
-
     MAX_STEPS = "max_steps"
     BUDGET_EXCEEDED = "budget_exceeded"
     TOKEN_LIMIT_EXCEEDED = "token_limit_exceeded"
@@ -48,8 +39,6 @@ class BreakerReason(StrEnum):
 
 
 class FailureCategory(StrEnum):
-    """High-level outcome classification for evaluated benchmark attempts."""
-
     PASSED = "passed"
     WRONG_PATCH_HIDDEN_FAIL = "wrong_patch_hidden_fail"
     BREAKER_LOOP = "breaker_loop"
@@ -61,8 +50,6 @@ class FailureCategory(StrEnum):
 
 
 class MessageRole(StrEnum):
-    """Chat message participant roles."""
-
     SYSTEM = "system"
     USER = "user"
     ASSISTANT = "assistant"
@@ -70,8 +57,6 @@ class MessageRole(StrEnum):
 
 
 class ExecResult(_StrictModel):
-    """Structured result of running a command inside a sandbox."""
-
     exit_code: int
     stdout: str = ""
     stderr: str = ""
@@ -83,8 +68,6 @@ class ExecResult(_StrictModel):
 
 
 class SnapshotArtifact(_StrictModel):
-    """Deterministic compressed snapshot of a sandbox workspace."""
-
     model_config = ConfigDict(
         extra="forbid",
         ser_json_bytes="base64",
@@ -102,29 +85,22 @@ class SnapshotArtifact(_StrictModel):
 
     @property
     def size_bytes(self) -> int:
-        """Return the byte length of the compressed archive payload."""
         return len(self.archive_bytes)
 
 
 class ToolDefinition(_StrictModel):
-    """JSON Schema specification of an agent tool."""
-
     name: str = Field(min_length=1)
     description: str
     parameters: dict[str, Any]
 
 
 class ToolCall(_StrictModel):
-    """Parsed tool invocation requested by an LLM."""
-
     id: str = Field(min_length=1)
     name: str = Field(min_length=1)
     arguments: dict[str, Any] = Field(default_factory=dict)
 
 
 class ToolResult(_StrictModel):
-    """Output returned to the LLM after executing a tool call."""
-
     tool_call_id: str = Field(min_length=1)
     tool_name: str = Field(min_length=1)
     output: str
@@ -133,8 +109,6 @@ class ToolResult(_StrictModel):
 
 
 class ChatMessage(_StrictModel):
-    """Provider-agnostic chat transcript message."""
-
     role: MessageRole
     content: str | None = None
     tool_calls: list[ToolCall] = Field(default_factory=list)
@@ -143,21 +117,16 @@ class ChatMessage(_StrictModel):
 
 
 class TokenUsage(_StrictModel):
-    """Token counts reported for a single model completion."""
-
     prompt_tokens: int = Field(default=0, ge=0)
     completion_tokens: int = Field(default=0, ge=0)
     cached_prompt_tokens: int = Field(default=0, ge=0)
 
     @property
     def total_tokens(self) -> int:
-        """Return the sum of prompt and completion tokens."""
         return self.prompt_tokens + self.completion_tokens
 
 
 class LLMResponse(_StrictModel):
-    """Normalized completion response from an LLM provider."""
-
     content: str | None = None
     tool_calls: list[ToolCall] = Field(default_factory=list)
     usage: TokenUsage | None = None
@@ -168,8 +137,6 @@ class LLMResponse(_StrictModel):
 
 
 class BreakerConfig(_StrictModel):
-    """Thresholds governing agent runtime circuit breakers."""
-
     max_steps: int = Field(default=15, ge=1)
     max_budget_usd: float = Field(default=0.50, ge=0.0)
     max_tokens: int = Field(default=100_000, ge=1)
@@ -180,8 +147,6 @@ class BreakerConfig(_StrictModel):
 
 
 class BreakerVerdict(_StrictModel):
-    """Decision returned by the circuit breaker evaluator."""
-
     tripped: bool
     reason: BreakerReason | None = None
     detail: str = ""
@@ -196,8 +161,6 @@ class BreakerVerdict(_StrictModel):
 
 
 class RunRecord(_StrictModel):
-    """Persisted metadata and lineage for a single agent run."""
-
     run_id: str = Field(min_length=1)
     task_id: str = Field(min_length=1)
     model: str = Field(min_length=1)
@@ -215,16 +178,10 @@ class RunRecord(_StrictModel):
 
 
 class StepRecord(_StrictModel):
-    """Persisted state transition for one step inside an agent run.
-
-    ``messages`` holds only the delta messages appended during this step; the
-    SQLite trace store persists them as ordered rows rather than duplicating the
-    full conversation prefix on every step.
-    """
-
     run_id: str = Field(min_length=1)
     step_index: int = Field(ge=0)
     role: MessageRole
+    # Stores only delta messages appended during this step.
     messages: list[ChatMessage] = Field(default_factory=list)
     tool_calls: list[ToolCall] = Field(default_factory=list)
     tool_results: list[ToolResult] = Field(default_factory=list)
@@ -243,8 +200,6 @@ class StepRecord(_StrictModel):
 
 
 class ForkOverrides(_StrictModel):
-    """Optional parameter overrides applied when forking a run from a checkpoint."""
-
     model: str | None = None
     system_prompt: str | None = None
     temperature: float | None = Field(default=None, ge=0.0, le=2.0)
@@ -254,8 +209,6 @@ class ForkOverrides(_StrictModel):
 
 
 class BenchmarkTask(_StrictModel):
-    """Definition of a single self-contained debugging benchmark task."""
-
     task_id: str = Field(min_length=1)
     title: str = Field(min_length=1)
     difficulty: Literal["easy", "medium", "hard"]
@@ -266,8 +219,6 @@ class BenchmarkTask(_StrictModel):
 
 
 class EvalSweepRecord(_StrictModel):
-    """Metadata describing an evaluation sweep across tasks and attempts."""
-
     sweep_id: str = Field(min_length=1)
     name: str = Field(min_length=1)
     model: str = Field(min_length=1)
@@ -276,8 +227,6 @@ class EvalSweepRecord(_StrictModel):
 
 
 class EvalResultRecord(_StrictModel):
-    """Graded outcome for a single benchmark task attempt."""
-
     sweep_id: str = Field(min_length=1)
     task_id: str = Field(min_length=1)
     attempt_index: int = Field(ge=0)
@@ -300,8 +249,6 @@ class EvalResultRecord(_StrictModel):
 
 
 class SweepComparison(_StrictModel):
-    """A/B comparison summary between a baseline and candidate eval sweep."""
-
     baseline_sweep_id: str = Field(min_length=1)
     candidate_sweep_id: str = Field(min_length=1)
     regressions: list[str] = Field(default_factory=list)

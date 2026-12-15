@@ -1,5 +1,3 @@
-"""Tests for Pydantic v2 domain schemas in agent_harness.types."""
-
 from __future__ import annotations
 
 from datetime import UTC, datetime

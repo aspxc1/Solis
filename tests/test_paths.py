@@ -1,5 +1,3 @@
-"""Invariant tests for pure workspace path and tar archive safety validators."""
-
 import io
 import tarfile
 from collections.abc import Sequence
@@ -15,20 +13,12 @@ from agent_harness.runtime.paths import (
     validate_tar_archive,
 )
 
-# --- Helpers ---
-
 
 def _build_tar(
     entries: Sequence[tuple[str, bytes, int, bytes | None, int | None]],
     *,
     compress: bool = False,
 ) -> bytes:
-    """Build an in-memory tar or tar.gz archive.
-
-    Each tuple is: ``(name, tar_type, mode, data, declared_size_override)``.
-    ``tar_type`` is e.g. ``tarfile.REGTYPE``, ``tarfile.DIRTYPE``,
-    ``tarfile.SYMTYPE``, ``tarfile.LNKTYPE``, or ``tarfile.FIFOTYPE``.
-    """
     buf = io.BytesIO()
     mode = "w:gz" if compress else "w"
     with tarfile.open(fileobj=buf, mode=mode) as tf:
@@ -48,9 +38,6 @@ def _build_tar(
                 info.size = 0
                 tf.addfile(info)
     return buf.getvalue()
-
-
-# --- Complementary workspace path invariant tests ---
 
 
 @pytest.mark.parametrize(
@@ -121,9 +108,6 @@ def test_reject_absolute_backslash_control_and_empty(bad_path: str) -> None:
 def test_reject_leading_dash_segments(bad_path: str) -> None:
     with pytest.raises(UnsafePathError):
         normalize_workspace_path(bad_path)
-
-
-# --- Complementary tar archive invariant tests ---
 
 
 @pytest.mark.parametrize("compress", [False, True])
@@ -263,7 +247,6 @@ def test_validate_rejects_gzip_decompression_bomb() -> None:
         [("bomb.bin", tarfile.REGTYPE, 0o644, b"\x00" * (2 * 1024 * 1024), None)],
         compress=True,
     )
-    # Compressed payload is only a few KB on the wire but expands to >2 MB.
     assert len(bomb) < 10_000
     with pytest.raises(UnsafeArchiveError):
         validate_tar_archive(

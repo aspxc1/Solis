@@ -1,15 +1,9 @@
-"""Thin provider-agnostic LLM client protocol, mock player, and disk cache."""
-
 from __future__ import annotations
 
-import hashlib
 import json
-import os
-import tempfile
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Protocol
 
 from openai import OpenAI, omit
@@ -36,8 +30,6 @@ from agent_harness.types import (
 
 
 class LLMClient(Protocol):
-    """Minimal synchronous chat-completion interface with tool-calling support."""
-
     def complete(
         self,
         messages: list[ChatMessage],
@@ -48,14 +40,11 @@ class LLMClient(Protocol):
         max_completion_tokens: int | None = None,
         parallel_tool_calls: bool | None = None,
     ) -> LLMResponse:
-        """Request a single completion turn from the model."""
         ...
 
 
 @dataclass(frozen=True, slots=True)
 class CallRecord:
-    """Recorded invocation captured by ScriptedMockLLMClient."""
-
     messages: list[ChatMessage]
     tools: list[ToolDefinition] | None
     model: str | None
@@ -65,8 +54,6 @@ class CallRecord:
 
 
 class ScriptedMockLLMClient:
-    """Deterministic LLM mock that replays a scripted sequence of responses or errors."""
-
     def __init__(
         self,
         responses: Sequence[LLMResponse | Exception],
@@ -111,7 +98,6 @@ class ScriptedMockLLMClient:
 
 
 def _serialize_messages(messages: Sequence[ChatMessage]) -> list[ChatCompletionMessageParam]:
-    """Convert internal ChatMessage schemas to OpenAI wire-format message dictionaries."""
     wire_messages: list[ChatCompletionMessageParam] = []
     for msg in messages:
         if msg.role == MessageRole.SYSTEM:
@@ -163,7 +149,6 @@ def _serialize_messages(messages: Sequence[ChatMessage]) -> list[ChatCompletionM
 
 
 def _serialize_tools(tools: Sequence[ToolDefinition]) -> list[ChatCompletionToolUnionParam]:
-    """Convert ToolDefinition schemas to OpenAI function-tool declarations."""
     return [
         {
             "type": "function",
@@ -178,7 +163,6 @@ def _serialize_tools(tools: Sequence[ToolDefinition]) -> list[ChatCompletionTool
 
 
 def _parse_completion(completion: ChatCompletion, latency_ms: float) -> LLMResponse:
-    """Parse an OpenAI ChatCompletion object into an LLMResponse, isolating bad tool JSON."""
     if not completion.choices:
         raise ValueError("LLM completion response contained no choices")
 
@@ -236,8 +220,6 @@ def _parse_completion(completion: ChatCompletion, latency_ms: float) -> LLMRespo
 
 
 class OpenAICompatibleClient:
-    """Thin chat-completion client compatible with OpenAI, OpenRouter, Groq, and Ollama."""
-
     def __init__(
         self,
         *,
@@ -290,88 +272,3 @@ class OpenAICompatibleClient:
         )
         latency_ms = (time.perf_counter() - started) * 1000.0
         return _parse_completion(completion, latency_ms)
-
-
-class DiskCachedLLMClient:
-    """Deterministic SHA-256 disk response cache wrapping any LLMClient."""
-
-    def __init__(
-        self,
-        inner: LLMClient,
-        cache_dir: Path,
-        *,
-        default_model: str | None = None,
-    ) -> None:
-        self._inner = inner
-        self._cache_dir = Path(cache_dir)
-        self._cache_dir.mkdir(parents=True, exist_ok=True)
-        inferred_default = getattr(inner, "default_model", "")
-        self._default_model = default_model if default_model is not None else str(inferred_default)
-        self.hits = 0
-        self.misses = 0
-
-    def _cache_key(
-        self,
-        messages: Sequence[ChatMessage],
-        tools: Sequence[ToolDefinition] | None,
-        model: str | None,
-        temperature: float,
-        max_completion_tokens: int | None = None,
-        parallel_tool_calls: bool | None = None,
-    ) -> str:
-        payload = {
-            "model": model if model is not None else self._default_model,
-            "temperature": temperature,
-            "max_completion_tokens": max_completion_tokens,
-            "parallel_tool_calls": parallel_tool_calls,
-            "messages": [msg.model_dump(mode="json") for msg in messages],
-            "tools": [tool.model_dump(mode="json") for tool in tools] if tools else [],
-        }
-        canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
-        return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
-
-    def complete(
-        self,
-        messages: list[ChatMessage],
-        tools: list[ToolDefinition] | None = None,
-        *,
-        model: str | None = None,
-        temperature: float = 0.0,
-        max_completion_tokens: int | None = None,
-        parallel_tool_calls: bool | None = None,
-    ) -> LLMResponse:
-        digest = self._cache_key(
-            messages,
-            tools,
-            model,
-            temperature,
-            max_completion_tokens,
-            parallel_tool_calls,
-        )
-        cache_path = self._cache_dir / f"{digest}.json"
-        if cache_path.exists():
-            self.hits += 1
-            return LLMResponse.model_validate_json(cache_path.read_text(encoding="utf-8"))
-
-        self.misses += 1
-        response = self._inner.complete(
-            messages,
-            tools,
-            model=model,
-            temperature=temperature,
-            max_completion_tokens=max_completion_tokens,
-            parallel_tool_calls=parallel_tool_calls,
-        )
-        serialized = response.model_dump_json(indent=2)
-
-        fd, tmp_name = tempfile.mkstemp(prefix=f"{digest}.", suffix=".tmp", dir=self._cache_dir)
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                handle.write(serialized)
-            os.replace(tmp_name, cache_path)
-        except BaseException:
-            if os.path.exists(tmp_name):
-                os.unlink(tmp_name)
-            raise
-
-        return response
