@@ -11,9 +11,12 @@ from agent_harness.runtime.sandbox import (
     RUN_ID_LABEL_KEY,
     DockerSandbox,
     InMemoryFakeSandbox,
+    SandboxConfig,
     SandboxError,
     SandboxNotStartedError,
+    _collect_bounded_stream,
     format_numbered_lines,
+    parse_cgroup_oom_kill_count,
     prune_orphans,
 )
 from agent_harness.types import ExecResult
@@ -306,6 +309,116 @@ def test_docker_sandbox_soft_timeout_keeps_container_alive() -> None:
             after = sb.exec(["python", "-c", "print('still alive')"])
             assert after.exit_code == 0
             assert after.stdout.strip() == "still alive"
+    finally:
+        prune_orphans(docker_client, run_id=run_id)
+
+
+@pytest.mark.parametrize(
+    ("events_text", "expected"),
+    [
+        ("low 0\nhigh 0\nmax 0\noom 1\noom_kill 2\noom_group_kill 0\n", 2),
+        ("oom 0\noom_kill 0\n", 0),
+        ("low 0\nhigh 0\n", None),
+        ("oom_kill not_an_int\n", None),
+        ("", None),
+    ],
+)
+def test_parse_cgroup_oom_kill_count(events_text: str, expected: int | None) -> None:
+    assert parse_cgroup_oom_kill_count(events_text) == expected
+
+
+def test_collect_bounded_stream_caps_bytes_and_drains_remaining() -> None:
+    drained = False
+
+    def _chunks() -> object:
+        nonlocal drained
+        yield (b"abcd", None)
+        yield (b"efghij", b"123")
+        yield (b"more_stdout", b"456789")
+        drained = True
+
+    out, err, out_trunc, err_trunc = _collect_bounded_stream(
+        _chunks(), max_output_bytes=6  # type: ignore[arg-type]
+    )
+    assert drained is True
+    assert out == b"abcdef"
+    assert err == b"123456"
+    assert out_trunc is True
+    assert err_trunc is True
+
+    exact_out, exact_err, exact_out_trunc, exact_err_trunc = _collect_bounded_stream(
+        [(b"123456", b"ab")],
+        max_output_bytes=6,
+    )
+    assert exact_out == b"123456"
+    assert exact_err == b"ab"
+    assert exact_out_trunc is False
+    assert exact_err_trunc is False
+
+    full_out, full_err, full_out_trunc, full_err_trunc = _collect_bounded_stream(
+        [(b"a" * 100, b"b" * 50)],
+        max_output_bytes=None,
+    )
+    assert full_out == b"a" * 100
+    assert full_err == b"b" * 50
+    assert full_out_trunc is False
+    assert full_err_trunc is False
+
+
+@pytest.mark.docker
+def test_docker_sandbox_streams_and_caps_noisy_output() -> None:
+    run_id = f"test-cap-{uuid.uuid4().hex[:8]}"
+    docker_client = docker.from_env()
+    try:
+        cfg = SandboxConfig(max_output_bytes=1024)
+        with DockerSandbox(run_id=run_id, config=cfg, client=docker_client) as sb:
+            res = sb.exec(
+                [
+                    "python",
+                    "-c",
+                    "import sys; "
+                    "sys.stdout.write('A' * 200000); sys.stdout.flush(); "
+                    "sys.stderr.write('B' * 200000); sys.stderr.flush()",
+                ]
+            )
+            assert res.exit_code == 0
+            assert res.stdout_truncated is True
+            assert res.stderr_truncated is True
+            assert len(res.stdout) == 1024
+            assert len(res.stderr) == 1024
+
+            big_payload = ("line_data\n" * 410).strip()
+            assert len(big_payload) > 4000
+            sb.write_file("large.txt", big_payload)
+            numbered = sb.read_file("large.txt")
+            assert numbered.startswith("1: line_data")
+            assert numbered.endswith("410: line_data")
+    finally:
+        prune_orphans(docker_client, run_id=run_id)
+
+
+@pytest.mark.docker
+def test_docker_sandbox_detects_child_oom_via_cgroup_events() -> None:
+    run_id = f"test-oom-{uuid.uuid4().hex[:8]}"
+    docker_client = docker.from_env()
+    try:
+        cfg = SandboxConfig(mem_limit="64m", memswap_limit="64m")
+        with DockerSandbox(run_id=run_id, config=cfg, client=docker_client) as sb:
+            res = sb.exec(
+                [
+                    "python",
+                    "-c",
+                    "chunks = [bytearray(b'x' * (1024 * 1024)) for _ in range(128)]",
+                ]
+            )
+            assert res.oom_killed is True
+            assert res.timed_out is False
+            assert res.exit_code == 137
+
+            after = sb.exec(["python", "-c", "print('alive')"])
+            assert after.exit_code == 0
+            assert after.oom_killed is False
+            assert after.stdout.strip() == "alive"
     finally:
         prune_orphans(docker_client, run_id=run_id)
 

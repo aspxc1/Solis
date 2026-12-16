@@ -203,8 +203,12 @@ def _handle_run_command(args: RunCommandArgs, sandbox: SandboxProtocol) -> str:
         parts.append("oom_killed: true")
     if exec_res.stdout:
         parts.append(f"stdout:\n{exec_res.stdout}")
+    if exec_res.stdout_truncated:
+        parts.append("[stdout truncated at sandbox cap — narrow output or redirect to a file]")
     if exec_res.stderr:
         parts.append(f"stderr:\n{exec_res.stderr}")
+    if exec_res.stderr_truncated:
+        parts.append("[stderr truncated at sandbox cap — narrow output or redirect to a file]")
     return "\n".join(parts)
 
 

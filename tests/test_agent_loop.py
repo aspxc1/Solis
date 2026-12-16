@@ -70,7 +70,13 @@ def test_tool_registry_error_handling(
 
 def test_run_command_nonzero_exit_is_not_tool_error() -> None:
     registry = build_default_registry()
-    exec_res = ExecResult(exit_code=1, stdout="1 failed\n", stderr="err\n")
+    exec_res = ExecResult(
+        exit_code=1,
+        stdout="1 failed\n",
+        stderr="err\n",
+        stdout_truncated=True,
+        stderr_truncated=True,
+    )
     with InMemoryFakeSandbox(exec_results=[exec_res]) as sb:
         res = registry.execute(
             ToolCall(id="c1", name="run_command", arguments={"command": "pytest"}),
@@ -80,6 +86,8 @@ def test_run_command_nonzero_exit_is_not_tool_error() -> None:
         assert res.is_error is False
         assert "1" in res.output
         assert "1 failed" in res.output
+        assert "stdout truncated" in res.output.lower()
+        assert "stderr truncated" in res.output.lower()
 
 
 def test_agent_loop_happy_path_and_token_accounting() -> None:

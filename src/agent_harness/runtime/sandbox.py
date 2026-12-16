@@ -8,7 +8,7 @@ import threading
 import time
 import uuid
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import PurePosixPath
 from typing import Any, Protocol, Self
@@ -123,6 +123,51 @@ class SandboxConfig:
     pids_limit: int = 128
     tmp_size: str = "64m"
     default_timeout_s: float = 30.0
+    max_output_bytes: int = 64 * 1024
+
+
+def parse_cgroup_oom_kill_count(memory_events_text: str) -> int | None:
+    for line in memory_events_text.splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[0] == "oom_kill":
+            try:
+                return int(parts[1])
+            except ValueError:
+                return None
+    return None
+
+
+def _append_bounded(buf: bytearray, chunk: bytes | None, max_bytes: int | None) -> bool:
+    if not chunk:
+        return False
+    if max_bytes is None:
+        buf.extend(chunk)
+        return False
+    remaining = max_bytes - len(buf)
+    if remaining <= 0:
+        return True
+    if len(chunk) > remaining:
+        buf.extend(chunk[:remaining])
+        return True
+    buf.extend(chunk)
+    return False
+
+
+def _collect_bounded_stream(
+    stream: Iterable[tuple[bytes | None, bytes | None]],
+    *,
+    max_output_bytes: int | None,
+) -> tuple[bytes, bytes, bool, bool]:
+    stdout_buf = bytearray()
+    stderr_buf = bytearray()
+    stdout_truncated = False
+    stderr_truncated = False
+    for out_chunk, err_chunk in stream:
+        if _append_bounded(stdout_buf, out_chunk, max_output_bytes):
+            stdout_truncated = True
+        if _append_bounded(stderr_buf, err_chunk, max_output_bytes):
+            stderr_truncated = True
+    return bytes(stdout_buf), bytes(stderr_buf), stdout_truncated, stderr_truncated
 
 
 def format_numbered_lines(
@@ -295,13 +340,19 @@ class DockerSandbox:
         config: SandboxConfig | None = None,
         client: Any | None = None,
     ) -> None:
+        resolved_config = config if config is not None else SandboxConfig()
+        if resolved_config.max_output_bytes <= 0:
+            raise ValueError(
+                f"max_output_bytes must be > 0, got {resolved_config.max_output_bytes}"
+            )
         self.run_id = run_id or uuid.uuid4().hex[:12]
-        self.config = config if config is not None else SandboxConfig()
+        self.config = resolved_config
         self._client: Any | None = client
         self._container: Any | None = None
         self._volume: Any | None = None
         self._image_id: str | None = None
         self._started = False
+        self._oom_kill_count = 0
 
     @property
     def image_id(self) -> str | None:
@@ -369,6 +420,7 @@ class DockerSandbox:
                 working_dir=WORKSPACE_DIR,
             )
             self._started = True
+            self._oom_kill_count = 0
         except Exception:
             self.close()
             raise
@@ -379,6 +431,7 @@ class DockerSandbox:
         self._container = None
         self._volume = None
         self._started = False
+        self._oom_kill_count = 0
 
         if container is not None:
             try:
@@ -468,9 +521,11 @@ class DockerSandbox:
         norm = normalize_workspace_path(path)
         format_numbered_lines("", start_line=start_line, end_line=end_line)
 
-        res = self.exec(
+        res = self._exec_raw(
             ["python", "-c", _READ_FILE_SCRIPT, WORKSPACE_DIR, norm],
             timeout_s=self.config.default_timeout_s,
+            max_output_bytes=None,
+            check_oom=False,
         )
         if res.exit_code == _EXIT_SYMLINK:
             raise UnsafePathError(f"Symlink rejected while reading {norm!r}")
@@ -490,9 +545,11 @@ class DockerSandbox:
         norm = normalize_workspace_path(path)
         payload = base64.b64encode(content.encode("utf-8")).decode("ascii")
 
-        res = self.exec(
+        res = self._exec_raw(
             ["python", "-c", _WRITE_FILE_SCRIPT, WORKSPACE_DIR, norm, payload],
             timeout_s=self.config.default_timeout_s,
+            max_output_bytes=None,
+            check_oom=False,
         )
         if res.exit_code == _EXIT_SYMLINK:
             raise UnsafePathError(f"Symlink rejected while writing {norm!r}")
@@ -505,9 +562,11 @@ class DockerSandbox:
         self._require_started()
         norm = normalize_workspace_path(path, allow_root=True)
 
-        res = self.exec(
+        res = self._exec_raw(
             ["python", "-c", _LIST_FILES_SCRIPT, WORKSPACE_DIR, norm],
             timeout_s=self.config.default_timeout_s,
+            max_output_bytes=None,
+            check_oom=False,
         )
         if res.exit_code == _EXIT_SYMLINK:
             raise UnsafePathError(f"Symlink rejected while listing {norm!r}")
@@ -523,7 +582,51 @@ class DockerSandbox:
             raise SandboxError("list_files helper returned non-list payload")
         return [str(item) for item in parsed]
 
+    def _read_oom_kill_count(self) -> int | None:
+        if not self._started or self._client is None or self._container is None:
+            return None
+        try:
+            api = self._client.api
+            exec_id = str(
+                api.exec_create(
+                    self._container.id,
+                    cmd=["cat", "/sys/fs/cgroup/memory.events"],
+                    user=f"{SANDBOX_UID}:{SANDBOX_GID}",
+                    stdout=True,
+                    stderr=False,
+                )["Id"]
+            )
+            raw = api.exec_start(exec_id, demux=False)
+            if not isinstance(raw, bytes):
+                return None
+            return parse_cgroup_oom_kill_count(raw.decode("utf-8", errors="replace"))
+        except Exception:
+            return None
+
+    def _check_container_oom_killed(self, container: Any) -> bool:
+        try:
+            container.reload()
+            state = container.attrs.get("State", {})
+            return bool(state.get("OOMKilled", False))
+        except Exception:
+            return False
+
     def exec(self, argv: list[str], *, timeout_s: float = 30.0) -> ExecResult:
+        return self._exec_raw(
+            argv,
+            timeout_s=timeout_s,
+            max_output_bytes=self.config.max_output_bytes,
+            check_oom=True,
+        )
+
+    def _exec_raw(
+        self,
+        argv: list[str],
+        *,
+        timeout_s: float,
+        max_output_bytes: int | None,
+        check_oom: bool,
+    ) -> ExecResult:
         client, container = self._require_started()
         if not argv:
             raise ValueError("argv must not be empty")
@@ -557,16 +660,15 @@ class DockerSandbox:
         started_at = time.monotonic()
         stdout_raw = b""
         stderr_raw = b""
+        stdout_truncated = False
+        stderr_truncated = False
 
         timer.start()
         try:
-            output = api.exec_start(exec_id, demux=True)
-            if isinstance(output, tuple) and len(output) == 2:
-                out_part, err_part = output
-                if isinstance(out_part, bytes):
-                    stdout_raw = out_part
-                if isinstance(err_part, bytes):
-                    stderr_raw = err_part
+            stream = api.exec_start(exec_id, stream=True, demux=True)
+            stdout_raw, stderr_raw, stdout_truncated, stderr_truncated = (
+                _collect_bounded_stream(stream, max_output_bytes=max_output_bytes)
+            )
         except Exception:
             if not hard_timed_out.is_set():
                 raise
@@ -584,20 +686,36 @@ class DockerSandbox:
                 stdout=stdout_text,
                 stderr=stderr_text,
                 timed_out=True,
+                stdout_truncated=stdout_truncated,
+                stderr_truncated=stderr_truncated,
                 duration_ms=duration_ms,
             )
 
         inspect_data = api.exec_inspect(exec_id)
         raw_code = inspect_data.get("ExitCode")
         exit_code = int(raw_code) if isinstance(raw_code, int) else 1
-        timed_out = exit_code == 124 or (
-            exit_code == 137 and duration_ms >= timeout_s * 1000.0
+
+        oom_killed = False
+        if check_oom and exit_code != 0:
+            current_oom = self._read_oom_kill_count()
+            if current_oom is not None and current_oom > self._oom_kill_count:
+                oom_killed = True
+                self._oom_kill_count = current_oom
+            elif exit_code == 137 and self._check_container_oom_killed(container):
+                oom_killed = True
+
+        timed_out = (not oom_killed) and (
+            exit_code == 124
+            or (exit_code == 137 and duration_ms >= timeout_s * 1000.0)
         )
         return ExecResult(
             exit_code=exit_code,
             stdout=stdout_text,
             stderr=stderr_text,
             timed_out=timed_out,
+            oom_killed=oom_killed,
+            stdout_truncated=stdout_truncated,
+            stderr_truncated=stderr_truncated,
             duration_ms=duration_ms,
         )
 
