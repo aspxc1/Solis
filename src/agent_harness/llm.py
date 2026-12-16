@@ -1,12 +1,23 @@
 from __future__ import annotations
 
 import json
+import random
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from typing import Protocol
 
-from openai import OpenAI, omit
+from openai import (
+    APIConnectionError,
+    APIStatusError,
+    APITimeoutError,
+    OpenAI,
+    OpenAIError,
+    RateLimitError,
+    omit,
+)
 from openai.types.chat import (
     ChatCompletion,
     ChatCompletionAssistantMessageParam,
@@ -219,6 +230,105 @@ def _parse_completion(completion: ChatCompletion, latency_ms: float) -> LLMRespo
     )
 
 
+_CONTEXT_OVERFLOW_PHRASES = (
+    "context_length_exceeded",
+    "maximum context length",
+    "context window",
+    "prompt is too long",
+    "input is too long",
+    "too many tokens",
+)
+
+
+class LLMError(RuntimeError):
+    pass
+
+
+class ContextOverflowError(LLMError):
+    pass
+
+
+class LLMTimeoutError(LLMError):
+    pass
+
+
+class LLMRequestError(LLMError):
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int | None = None,
+        attempts: int = 1,
+    ) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.attempts = attempts
+
+
+def _is_context_overflow(exc: APIStatusError) -> bool:
+    if exc.status_code not in (400, 413, 422):
+        return False
+    if exc.code == "context_length_exceeded":
+        return True
+    if isinstance(exc.body, dict):
+        if exc.body.get("code") == "context_length_exceeded":
+            return True
+        nested = exc.body.get("error")
+        if isinstance(nested, dict) and nested.get("code") == "context_length_exceeded":
+            return True
+    lowered = str(exc).lower()
+    for phrase in _CONTEXT_OVERFLOW_PHRASES:
+        if phrase in lowered:
+            return True
+    return False
+
+
+def _is_retryable_error(exc: Exception) -> bool:
+    if isinstance(exc, (RateLimitError, APITimeoutError, APIConnectionError)):
+        return True
+    if isinstance(exc, APIStatusError):
+        return exc.status_code in (408, 429) or exc.status_code >= 500
+    return False
+
+
+def _parse_retry_after(exc: Exception) -> float | None:
+    if not isinstance(exc, APIStatusError) or exc.response is None:
+        return None
+    raw = exc.response.headers.get("retry-after")
+    if not raw:
+        return None
+    stripped = raw.strip()
+    try:
+        seconds = float(stripped)
+        if seconds >= 0:
+            return seconds
+        return None
+    except ValueError:
+        pass
+    try:
+        dt = parsedate_to_datetime(stripped)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=UTC)
+        return max(0.0, (dt - datetime.now(UTC)).total_seconds())
+    except (TypeError, ValueError):
+        return None
+
+
+def _compute_backoff(
+    attempt: int,
+    *,
+    base_delay_s: float,
+    max_delay_s: float,
+    retry_after_s: float | None,
+    jitter_fn: Callable[[], float],
+) -> float:
+    if retry_after_s is not None:
+        return max(0.0, retry_after_s)
+    exp_delay = min(max_delay_s, base_delay_s * (2.0**attempt))
+    jitter = max(0.0, min(1.0, jitter_fn()))
+    return float(exp_delay * (0.5 + 0.5 * jitter))
+
+
 class OpenAICompatibleClient:
     def __init__(
         self,
@@ -227,11 +337,38 @@ class OpenAICompatibleClient:
         api_key: str | None = None,
         base_url: str | None = None,
         timeout: float = 60.0,
-        max_retries: int = 0,
+        max_retries: int = 3,
+        request_deadline_s: float | None = 180.0,
+        backoff_base_s: float = 1.0,
+        backoff_max_s: float = 30.0,
         client: OpenAI | None = None,
+        clock: Callable[[], float] | None = None,
+        sleep: Callable[[float], None] | None = None,
+        jitter_fn: Callable[[], float] | None = None,
     ) -> None:
+        if timeout <= 0:
+            raise ValueError(f"timeout must be > 0, got {timeout}")
+        if max_retries < 0:
+            raise ValueError(f"max_retries must be >= 0, got {max_retries}")
+        if request_deadline_s is not None and request_deadline_s <= 0:
+            raise ValueError(
+                f"request_deadline_s must be > 0 or None, got {request_deadline_s}"
+            )
+        if backoff_base_s < 0:
+            raise ValueError(f"backoff_base_s must be >= 0, got {backoff_base_s}")
+        if backoff_max_s < 0:
+            raise ValueError(f"backoff_max_s must be >= 0, got {backoff_max_s}")
+
         self.default_model = model
         self.max_retries = max_retries
+        self.total_retries = 0
+        self._timeout = timeout
+        self._request_deadline_s = request_deadline_s
+        self._backoff_base_s = backoff_base_s
+        self._backoff_max_s = backoff_max_s
+        self._clock = clock if clock is not None else time.monotonic
+        self._sleep = sleep if sleep is not None else time.sleep
+        self._jitter_fn = jitter_fn if jitter_fn is not None else random.random
         self._client = (
             client
             if client is not None
@@ -239,7 +376,7 @@ class OpenAICompatibleClient:
                 api_key=api_key,
                 base_url=base_url,
                 timeout=timeout,
-                max_retries=max_retries,
+                max_retries=0,
             )
         )
 
@@ -257,18 +394,91 @@ class OpenAICompatibleClient:
         wire_messages = _serialize_messages(messages)
         wire_tools = _serialize_tools(tools) if tools else omit
 
-        started = time.perf_counter()
-        completion = self._client.chat.completions.create(
-            model=resolved_model,
-            messages=wire_messages,
-            tools=wire_tools,
-            temperature=temperature,
-            max_completion_tokens=(
-                max_completion_tokens if max_completion_tokens is not None else omit
-            ),
-            parallel_tool_calls=(
-                parallel_tool_calls if parallel_tool_calls is not None else omit
-            ),
+        started = self._clock()
+        deadline = (
+            started + self._request_deadline_s
+            if self._request_deadline_s is not None
+            else None
         )
-        latency_ms = (time.perf_counter() - started) * 1000.0
-        return _parse_completion(completion, latency_ms)
+
+        for attempt in range(self.max_retries + 1):
+            attempt_timeout = self._timeout
+            if deadline is not None:
+                remaining = deadline - self._clock()
+                if remaining <= 0:
+                    raise LLMTimeoutError(
+                        f"LLM request exceeded {self._request_deadline_s}s deadline"
+                    )
+                attempt_timeout = min(self._timeout, remaining)
+
+            try:
+                completion = self._client.chat.completions.create(
+                    model=resolved_model,
+                    messages=wire_messages,
+                    tools=wire_tools,
+                    temperature=temperature,
+                    max_completion_tokens=(
+                        max_completion_tokens if max_completion_tokens is not None else omit
+                    ),
+                    parallel_tool_calls=(
+                        parallel_tool_calls if parallel_tool_calls is not None else omit
+                    ),
+                    timeout=attempt_timeout,
+                )
+                latency_ms = max(0.0, (self._clock() - started) * 1000.0)
+                return _parse_completion(completion, latency_ms)
+            except Exception as exc:
+                if isinstance(exc, APIStatusError) and _is_context_overflow(exc):
+                    raise ContextOverflowError(
+                        f"Context window exceeded: {exc.message}"
+                    ) from exc
+
+                if _is_retryable_error(exc):
+                    if attempt >= self.max_retries:
+                        if isinstance(exc, APITimeoutError):
+                            raise LLMTimeoutError(
+                                f"LLM request timed out after {attempt + 1} attempts"
+                            ) from exc
+                        status_code = (
+                            exc.status_code if isinstance(exc, APIStatusError) else None
+                        )
+                        raise LLMRequestError(
+                            f"LLM request failed after {attempt + 1} attempts: {exc}",
+                            status_code=status_code,
+                            attempts=attempt + 1,
+                        ) from exc
+
+                    delay = _compute_backoff(
+                        attempt,
+                        base_delay_s=self._backoff_base_s,
+                        max_delay_s=self._backoff_max_s,
+                        retry_after_s=_parse_retry_after(exc),
+                        jitter_fn=self._jitter_fn,
+                    )
+                    if deadline is not None:
+                        remaining_now = deadline - self._clock()
+                        if remaining_now <= 0 or delay >= remaining_now:
+                            raise LLMTimeoutError(
+                                f"LLM request deadline ({self._request_deadline_s}s) "
+                                "reached before retry backoff"
+                            ) from exc
+
+                    self.total_retries += 1
+                    if delay > 0:
+                        self._sleep(delay)
+                    continue
+
+                if isinstance(exc, APIStatusError):
+                    raise LLMRequestError(
+                        f"LLM API error ({exc.status_code}): {exc.message}",
+                        status_code=exc.status_code,
+                        attempts=attempt + 1,
+                    ) from exc
+                if isinstance(exc, OpenAIError):
+                    raise LLMRequestError(
+                        f"LLM client error: {exc}",
+                        attempts=attempt + 1,
+                    ) from exc
+                raise
+
+        raise LLMRequestError("LLM request failed unexpectedly")
