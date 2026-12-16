@@ -163,7 +163,13 @@ def test_remaining_schemas_reject_extra_fields() -> None:
     assert BreakerReason.CONTEXT_OVERFLOW == "context_overflow"
 
     cfg = BreakerConfig()
-    assert cfg.max_steps == 15
+    assert cfg.max_steps is None
+    assert cfg.max_budget_usd is None
+    assert cfg.max_tokens is None
+    assert cfg.max_wall_time_s is None
+    assert cfg.max_consecutive_tool_errors == 4
+    with pytest.raises(ValidationError):
+        BreakerConfig(max_steps=0)
 
     overrides = ForkOverrides(injected_user_hint="Check edge case")
     assert overrides.injected_user_hint == "Check edge case"

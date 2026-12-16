@@ -2,11 +2,12 @@ from __future__ import annotations
 
 import pytest
 
-from agent_harness.llm import ScriptedMockLLMClient
+from agent_harness.llm import ContextOverflowError, ScriptedMockLLMClient
 from agent_harness.runtime.agent_loop import (
     AgentLoop,
     AgentLoopConfig,
     build_default_registry,
+    make_post_edit_check_hook,
 )
 from agent_harness.runtime.sandbox import InMemoryFakeSandbox
 from agent_harness.types import (
@@ -290,3 +291,118 @@ def test_agent_loop_post_tool_hook_and_max_steps_breaker() -> None:
     assert breaker_res.status == RunStatus.BREAKER_TRIPPED
     assert breaker_res.breaker_reason == BreakerReason.MAX_STEPS
     assert len(breaker_res.turns) == 2
+
+
+def test_agent_loop_context_overflow_trips_breaker() -> None:
+    llm = ScriptedMockLLMClient(
+        responses=[ContextOverflowError("maximum context length exceeded")]
+    )
+    with InMemoryFakeSandbox() as sb:
+        res = AgentLoop(llm=llm, sandbox=sb).run(system_prompt="sys", user_prompt="go")
+
+    assert res.status == RunStatus.BREAKER_TRIPPED
+    assert res.breaker_reason == BreakerReason.CONTEXT_OVERFLOW
+    assert res.turns == []
+    assert res.final_summary is None
+
+
+@pytest.mark.parametrize(
+    ("call", "initial_result", "exec_results", "expected_cmds", "expected_substr"),
+    [
+        (
+            ToolCall(id="c1", name="write_file", arguments={"path": "app.py", "content": "x = ("}),
+            ToolResult(tool_call_id="c1", tool_name="write_file", output="Wrote 5 bytes to app.py"),
+            [ExecResult(exit_code=1, stderr="SyntaxError: invalid syntax")],
+            [["python", "-m", "py_compile", "app.py"]],
+            "SyntaxError: invalid syntax",
+        ),
+        (
+            ToolCall(
+                id="c2",
+                name="write_file",
+                arguments={"path": "index.js", "content": "const x = 1;"},
+            ),
+            ToolResult(
+                tool_call_id="c2", tool_name="write_file", output="Wrote 12 bytes to index.js"
+            ),
+            [ExecResult(exit_code=0)],
+            [["node", "--check", "index.js"]],
+            None,
+        ),
+        (
+            ToolCall(
+                id="c3",
+                name="write_file",
+                arguments={"path": "README.md", "content": "# hi"},
+            ),
+            ToolResult(
+                tool_call_id="c3", tool_name="write_file", output="Wrote 4 bytes to README.md"
+            ),
+            [],
+            [],
+            None,
+        ),
+        (
+            ToolCall(
+                id="c4",
+                name="write_file",
+                arguments={"path": "app.ts", "content": "const x: number = 'bad';"},
+            ),
+            ToolResult(
+                tool_call_id="c4", tool_name="write_file", output="Wrote 24 bytes to app.ts"
+            ),
+            [ExecResult(exit_code=2, stdout="error TS2322")],
+            [["tsc", "--noEmit"]],
+            "error TS2322",
+        ),
+        (
+            ToolCall(id="c5", name="read_file", arguments={"path": "app.py"}),
+            ToolResult(tool_call_id="c5", tool_name="read_file", output="1: x = 1"),
+            [],
+            [],
+            None,
+        ),
+        (
+            ToolCall(
+                id="c6",
+                name="write_file",
+                arguments={"path": "../bad.py", "content": "x = 1"},
+            ),
+            ToolResult(
+                tool_call_id="c6",
+                tool_name="write_file",
+                output="unsafe",
+                is_error=True,
+                error_type="unsafe_path",
+            ),
+            [],
+            [],
+            None,
+        ),
+    ],
+)
+def test_make_post_edit_check_hook(
+    call: ToolCall,
+    initial_result: ToolResult,
+    exec_results: list[ExecResult],
+    expected_cmds: list[list[str]],
+    expected_substr: str | None,
+) -> None:
+    hook = make_post_edit_check_hook(
+        {
+            ".py": ["python", "-m", "py_compile", "{path}"],
+            ".js": ["node", "--check", "{path}"],
+            "ts": ["tsc", "--noEmit"],
+        }
+    )
+    with InMemoryFakeSandbox(exec_results=exec_results) as sb:
+        updated = hook(call, initial_result, sb)
+        assert sb.exec_history == expected_cmds
+
+    assert updated.is_error is initial_result.is_error
+    if expected_substr is None:
+        assert updated.output == initial_result.output
+    else:
+        assert updated.output.startswith(initial_result.output)
+        assert "post-edit check failed" in updated.output.lower()
+        assert expected_substr in updated.output

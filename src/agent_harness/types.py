@@ -137,13 +137,13 @@ class LLMResponse(_StrictModel):
 
 
 class BreakerConfig(_StrictModel):
-    max_steps: int = Field(default=15, ge=1)
-    max_budget_usd: float = Field(default=0.50, ge=0.0)
-    max_tokens: int = Field(default=100_000, ge=1)
-    max_wall_time_s: float = Field(default=120.0, gt=0.0)
-    duplicate_call_threshold: int = Field(default=3, ge=2)
-    oscillation_window: int = Field(default=4, ge=4)
-    max_consecutive_tool_errors: int = Field(default=4, ge=1)
+    max_steps: int | None = Field(default=None, ge=1)
+    max_budget_usd: float | None = Field(default=None, ge=0.0)
+    max_tokens: int | None = Field(default=None, ge=1)
+    max_wall_time_s: float | None = Field(default=None, gt=0.0)
+    duplicate_call_threshold: int | None = Field(default=3, ge=2)
+    oscillation_window: int | None = Field(default=4, ge=4)
+    max_consecutive_tool_errors: int | None = Field(default=4, ge=1)
 
 
 class BreakerVerdict(_StrictModel):

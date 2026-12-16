@@ -1,12 +1,14 @@
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from pathlib import PurePosixPath
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from agent_harness.llm import LLMClient
+from agent_harness.llm import ContextOverflowError, LLMClient
+from agent_harness.runtime.breakers import CircuitBreaker
 from agent_harness.runtime.paths import UnsafePathError
 from agent_harness.runtime.sandbox import SandboxProtocol
 from agent_harness.types import (
@@ -93,6 +95,68 @@ class AgentRunResult:
     total_prompt_tokens: int
     total_completion_tokens: int
     total_cached_prompt_tokens: int
+
+
+def make_post_edit_check_hook(
+    checks_by_suffix: Mapping[str, Sequence[str]],
+    *,
+    timeout_s: float = 10.0,
+) -> PostToolHook:
+    if timeout_s <= 0:
+        raise ValueError(f"timeout_s must be > 0, got {timeout_s}")
+
+    normalized: dict[str, tuple[str, ...]] = {}
+    for raw_suffix, cmd in checks_by_suffix.items():
+        suffix = raw_suffix.strip().lower()
+        if not suffix:
+            raise ValueError("Check suffix must not be empty")
+        if not suffix.startswith("."):
+            suffix = f".{suffix}"
+        if not cmd:
+            raise ValueError(f"Check command for suffix {suffix!r} must not be empty")
+        normalized[suffix] = tuple(cmd)
+
+    def _hook(call: ToolCall, result: ToolResult, sandbox: SandboxProtocol) -> ToolResult:
+        if call.name != "write_file" or result.is_error:
+            return result
+        raw_path = call.arguments.get("path")
+        if not isinstance(raw_path, str) or not raw_path:
+            return result
+        suffix = PurePosixPath(raw_path).suffix.lower()
+        template = normalized.get(suffix)
+        if template is None:
+            return result
+
+        argv = [part.replace("{path}", raw_path) for part in template]
+        exec_res = sandbox.exec(argv, timeout_s=timeout_s)
+        if exec_res.exit_code == 0:
+            return result
+
+        detail_parts: list[str] = []
+        stderr_text = exec_res.stderr.strip()
+        stdout_text = exec_res.stdout.strip()
+        if stderr_text:
+            detail_parts.append(stderr_text)
+        if stdout_text:
+            detail_parts.append(stdout_text)
+        if not detail_parts:
+            if exec_res.timed_out:
+                detail_parts.append("timed out")
+            elif exec_res.oom_killed:
+                detail_parts.append("oom killed")
+            else:
+                detail_parts.append("(no output)")
+        detail = "\n".join(detail_parts)
+        return result.model_copy(
+            update={
+                "output": (
+                    f"{result.output}\n"
+                    f"[post-edit check failed (exit {exec_res.exit_code})]:\n{detail}"
+                )
+            }
+        )
+
+    return _hook
 
 
 class ToolRegistry:
@@ -260,12 +324,14 @@ class AgentLoop:
         registry: ToolRegistry | None = None,
         config: AgentLoopConfig | None = None,
         post_tool_hook: PostToolHook | None = None,
+        breaker: CircuitBreaker | None = None,
     ) -> None:
         self._llm = llm
         self._sandbox = sandbox
         self._registry = registry
         self._config = config if config is not None else AgentLoopConfig()
         self._post_tool_hook = post_tool_hook
+        self._breaker = breaker
 
     def run(self, *, system_prompt: str, user_prompt: str) -> AgentRunResult:
         registry = self._registry if self._registry is not None else build_default_registry()
@@ -279,30 +345,64 @@ class AgentLoop:
         ]
         tool_defs = registry.definitions()
         turns: list[LoopTurn] = []
-        while True:
-            if self._config.max_steps is not None and step_index >= self._config.max_steps:
-                return AgentRunResult(
-                    status=RunStatus.BREAKER_TRIPPED,
-                    breaker_reason=BreakerReason.MAX_STEPS,
-                    final_summary=None,
-                    messages=messages,
-                    turns=turns,
-                    total_prompt_tokens=total_prompt_tokens,
-                    total_completion_tokens=total_completion_tokens,
-                    total_cached_prompt_tokens=total_cached_prompt_tokens,
-                )
-            response = self._llm.complete(
+
+        def _build_result(
+            status: RunStatus,
+            breaker_reason: BreakerReason | None,
+            final_summary: str | None,
+        ) -> AgentRunResult:
+            return AgentRunResult(
+                status=status,
+                breaker_reason=breaker_reason,
+                final_summary=final_summary,
                 messages=messages,
-                tools=tool_defs,
-                model=self._config.model,
-                temperature=self._config.temperature,
-                max_completion_tokens=self._config.max_completion_tokens,
-                parallel_tool_calls=False,
+                turns=turns,
+                total_prompt_tokens=total_prompt_tokens,
+                total_completion_tokens=total_completion_tokens,
+                total_cached_prompt_tokens=total_cached_prompt_tokens,
             )
+
+        while True:
+            if self._breaker is not None:
+                pre_verdict = self._breaker.check_before_step(step_index)
+                if pre_verdict.tripped:
+                    return _build_result(RunStatus.BREAKER_TRIPPED, pre_verdict.reason, None)
+            if self._config.max_steps is not None and step_index >= self._config.max_steps:
+                return _build_result(RunStatus.BREAKER_TRIPPED, BreakerReason.MAX_STEPS, None)
+
+            try:
+                response = self._llm.complete(
+                    messages=messages,
+                    tools=tool_defs,
+                    model=self._config.model,
+                    temperature=self._config.temperature,
+                    max_completion_tokens=self._config.max_completion_tokens,
+                    parallel_tool_calls=False,
+                )
+            except ContextOverflowError:
+                return _build_result(
+                    RunStatus.BREAKER_TRIPPED,
+                    BreakerReason.CONTEXT_OVERFLOW,
+                    None,
+                )
+
             if response.usage is not None:
                 total_prompt_tokens += response.usage.prompt_tokens
                 total_completion_tokens += response.usage.completion_tokens
                 total_cached_prompt_tokens += response.usage.cached_prompt_tokens
+
+            if self._breaker is not None:
+                usage_verdict = self._breaker.record_llm_response(response.usage)
+                if usage_verdict.tripped:
+                    turns.append(
+                        LoopTurn(
+                            step_index=step_index,
+                            response=response,
+                            tool_calls=list(response.tool_calls),
+                            tool_results=[],
+                        )
+                    )
+                    return _build_result(RunStatus.BREAKER_TRIPPED, usage_verdict.reason, None)
 
             if response.raw_tool_call_errors:
                 messages.append(
@@ -407,16 +507,19 @@ class AgentLoop:
                         tool_results=turn_results,
                     )
                 )
+                if self._breaker is not None:
+                    tool_verdict = self._breaker.record_tool_result(first_result)
+                    if tool_verdict.tripped:
+                        return _build_result(
+                            RunStatus.BREAKER_TRIPPED,
+                            tool_verdict.reason,
+                            None,
+                        )
                 if first_call.name == "finish" and not first_result.is_error:
-                    return AgentRunResult(
-                        status=RunStatus.COMPLETED,
-                        breaker_reason=None,
-                        final_summary=first_result.output,
-                        messages=messages,
-                        turns=turns,
-                        total_prompt_tokens=total_prompt_tokens,
-                        total_completion_tokens=total_completion_tokens,
-                        total_cached_prompt_tokens=total_cached_prompt_tokens,
+                    return _build_result(
+                        RunStatus.COMPLETED,
+                        None,
+                        first_result.output,
                     )
 
             step_index += 1
