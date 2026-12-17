@@ -29,7 +29,6 @@ class RunStatus(StrEnum):
 
 class BreakerReason(StrEnum):
     MAX_STEPS = "max_steps"
-    BUDGET_EXCEEDED = "budget_exceeded"
     TOKEN_LIMIT_EXCEEDED = "token_limit_exceeded"
     WALL_TIME_EXCEEDED = "wall_time_exceeded"
     EXACT_DUPLICATE_LOOP = "exact_duplicate_loop"
@@ -42,7 +41,6 @@ class FailureCategory(StrEnum):
     PASSED = "passed"
     WRONG_PATCH_HIDDEN_FAIL = "wrong_patch_hidden_fail"
     BREAKER_LOOP = "breaker_loop"
-    BREAKER_BUDGET = "breaker_budget"
     BREAKER_MAX_STEPS = "breaker_max_steps"
     SANDBOX_TIMEOUT = "sandbox_timeout"
     INVALID_TOOL_JSON = "invalid_tool_json"
@@ -138,7 +136,6 @@ class LLMResponse(_StrictModel):
 
 class BreakerConfig(_StrictModel):
     max_steps: int | None = Field(default=None, ge=1)
-    max_budget_usd: float | None = Field(default=None, ge=0.0)
     max_tokens: int | None = Field(default=None, ge=1)
     max_wall_time_s: float | None = Field(default=None, gt=0.0)
     duplicate_call_threshold: int | None = Field(default=3, ge=2)
@@ -162,7 +159,6 @@ class BreakerVerdict(_StrictModel):
 
 class RunRecord(_StrictModel):
     run_id: str = Field(min_length=1)
-    task_id: str = Field(min_length=1)
     model: str = Field(min_length=1)
     image_id: str | None = None
     system_prompt: str
@@ -172,7 +168,6 @@ class RunRecord(_StrictModel):
     parent_run_id: str | None = None
     forked_from_step: int | None = Field(default=None, ge=0)
     total_tokens: int = Field(default=0, ge=0)
-    total_cost_usd: float = Field(default=0.0, ge=0.0)
     started_at: datetime
     finished_at: datetime | None = None
 
@@ -180,13 +175,12 @@ class RunRecord(_StrictModel):
 class StepRecord(_StrictModel):
     run_id: str = Field(min_length=1)
     step_index: int = Field(ge=0)
-    role: MessageRole
     # Stores only delta messages appended during this step.
     messages: list[ChatMessage] = Field(default_factory=list)
     tool_calls: list[ToolCall] = Field(default_factory=list)
     tool_results: list[ToolResult] = Field(default_factory=list)
-    pre_snapshot_hash: str
-    post_snapshot_hash: str
+    pre_snapshot_hash: str | None = None
+    post_snapshot_hash: str | None = None
     diff_patch: str = ""
     prompt_tokens: int = Field(default=0, ge=0)
     completion_tokens: int = Field(default=0, ge=0)
@@ -195,7 +189,9 @@ class StepRecord(_StrictModel):
 
     @field_validator("pre_snapshot_hash", "post_snapshot_hash")
     @classmethod
-    def _check_snapshot_hashes(cls, value: str) -> str:
+    def _check_snapshot_hashes(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
         return _validate_sha256_hex(value)
 
 
@@ -205,7 +201,6 @@ class ForkOverrides(_StrictModel):
     temperature: float | None = Field(default=None, ge=0.0, le=2.0)
     injected_user_hint: str | None = None
     max_steps: int | None = Field(default=None, ge=1)
-    max_budget_usd: float | None = Field(default=None, ge=0.0)
 
 
 class BenchmarkTask(_StrictModel):
@@ -234,7 +229,6 @@ class EvalResultRecord(_StrictModel):
     passed: bool
     hidden_tests_passed: int = Field(ge=0)
     hidden_tests_total: int = Field(ge=0)
-    cost_usd: float = Field(ge=0.0)
     steps_used: int = Field(ge=0)
     failure_category: FailureCategory
 
@@ -253,6 +247,5 @@ class SweepComparison(_StrictModel):
     candidate_sweep_id: str = Field(min_length=1)
     regressions: list[str] = Field(default_factory=list)
     improvements: list[str] = Field(default_factory=list)
-    cost_delta_usd: float
     avg_steps_delta: float
     pass_at_1_delta: float

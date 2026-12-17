@@ -63,7 +63,6 @@ def test_snapshot_and_step_reject_invalid_sha256(bad_sha: str) -> None:
         StepRecord(
             run_id="run-1",
             step_index=0,
-            role=MessageRole.ASSISTANT,
             pre_snapshot_hash=bad_sha,
             post_snapshot_hash=VALID_SHA,
         )
@@ -84,7 +83,7 @@ def test_breaker_verdict_consistency_validator() -> None:
         BreakerVerdict(tripped=True, reason=None)
 
     with pytest.raises(ValidationError):
-        BreakerVerdict(tripped=False, reason=BreakerReason.BUDGET_EXCEEDED)
+        BreakerVerdict(tripped=False, reason=BreakerReason.TOKEN_LIMIT_EXCEEDED)
 
 
 def test_token_usage_and_eval_result_validation() -> None:
@@ -104,7 +103,6 @@ def test_token_usage_and_eval_result_validation() -> None:
             passed=False,
             hidden_tests_passed=5,
             hidden_tests_total=4,
-            cost_usd=0.01,
             steps_used=3,
             failure_category=FailureCategory.WRONG_PATCH_HIDDEN_FAIL,
         )
@@ -114,13 +112,11 @@ def test_full_run_and_step_json_round_trip() -> None:
     now = datetime(2026, 11, 22, 12, 0, 0, tzinfo=UTC)
     run = RunRecord(
         run_id="run-01",
-        task_id="01_lru_cache_eviction",
         model="gpt-4o-mini",
         image_id="sha256:" + VALID_SHA,
         system_prompt="Fix the bug.",
         status=RunStatus.COMPLETED,
         total_tokens=42,
-        total_cost_usd=0.002,
         started_at=now,
         finished_at=now,
     )
@@ -133,7 +129,6 @@ def test_full_run_and_step_json_round_trip() -> None:
     step = StepRecord(
         run_id="run-01",
         step_index=1,
-        role=MessageRole.ASSISTANT,
         messages=[msg],
         tool_calls=[tc],
         tool_results=[tr],
@@ -146,6 +141,10 @@ def test_full_run_and_step_json_round_trip() -> None:
     )
     restored_step = StepRecord.model_validate_json(step.model_dump_json())
     assert restored_step == step
+
+    step_no_hashes = StepRecord(run_id="r", step_index=0)
+    assert step_no_hashes.pre_snapshot_hash is None
+    assert step_no_hashes.post_snapshot_hash is None
 
 
 def test_remaining_schemas_reject_extra_fields() -> None:
@@ -164,7 +163,6 @@ def test_remaining_schemas_reject_extra_fields() -> None:
 
     cfg = BreakerConfig()
     assert cfg.max_steps is None
-    assert cfg.max_budget_usd is None
     assert cfg.max_tokens is None
     assert cfg.max_wall_time_s is None
     assert cfg.max_consecutive_tool_errors == 4
@@ -196,7 +194,6 @@ def test_remaining_schemas_reject_extra_fields() -> None:
         candidate_sweep_id="sw-2",
         regressions=[],
         improvements=["01_lru_cache_eviction"],
-        cost_delta_usd=-0.01,
         avg_steps_delta=-1.5,
         pass_at_1_delta=0.25,
     )

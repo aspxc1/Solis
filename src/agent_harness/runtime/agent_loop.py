@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import PurePosixPath
 from typing import Any
 
@@ -74,6 +74,10 @@ class LoopTurn:
     response: LLMResponse
     tool_calls: list[ToolCall]
     tool_results: list[ToolResult]
+    delta_messages: list[ChatMessage] = field(default_factory=list)
+
+
+OnTurnCallback = Callable[[LoopTurn], None]
 
 
 @dataclass(frozen=True)
@@ -325,6 +329,7 @@ class AgentLoop:
         config: AgentLoopConfig | None = None,
         post_tool_hook: PostToolHook | None = None,
         breaker: CircuitBreaker | None = None,
+        on_turn: OnTurnCallback | None = None,
     ) -> None:
         self._llm = llm
         self._sandbox = sandbox
@@ -332,6 +337,7 @@ class AgentLoop:
         self._config = config if config is not None else AgentLoopConfig()
         self._post_tool_hook = post_tool_hook
         self._breaker = breaker
+        self._on_turn = on_turn
 
     def run(self, *, system_prompt: str, user_prompt: str) -> AgentRunResult:
         registry = self._registry if self._registry is not None else build_default_registry()
@@ -362,6 +368,11 @@ class AgentLoop:
                 total_cached_prompt_tokens=total_cached_prompt_tokens,
             )
 
+        def _record_turn(turn: LoopTurn) -> None:
+            turns.append(turn)
+            if self._on_turn is not None:
+                self._on_turn(turn)
+
         while True:
             if self._breaker is not None:
                 pre_verdict = self._breaker.check_before_step(step_index)
@@ -370,6 +381,7 @@ class AgentLoop:
             if self._config.max_steps is not None and step_index >= self._config.max_steps:
                 return _build_result(RunStatus.BREAKER_TRIPPED, BreakerReason.MAX_STEPS, None)
 
+            msg_start = len(messages)
             try:
                 response = self._llm.complete(
                     messages=messages,
@@ -394,12 +406,13 @@ class AgentLoop:
             if self._breaker is not None:
                 usage_verdict = self._breaker.record_llm_response(response.usage)
                 if usage_verdict.tripped:
-                    turns.append(
+                    _record_turn(
                         LoopTurn(
                             step_index=step_index,
                             response=response,
                             tool_calls=list(response.tool_calls),
                             tool_results=[],
+                            delta_messages=[],
                         )
                     )
                     return _build_result(RunStatus.BREAKER_TRIPPED, usage_verdict.reason, None)
@@ -407,14 +420,6 @@ class AgentLoop:
             if response.raw_tool_call_errors:
                 messages.append(
                     ChatMessage(role=MessageRole.ASSISTANT, content=response.content)
-                )
-                turns.append(
-                    LoopTurn(
-                        step_index=step_index,
-                        response=response,
-                        tool_calls=list(response.tool_calls),
-                        tool_results=[],
-                    )
                 )
                 joined_errors = "; ".join(response.raw_tool_call_errors)
                 truncation_note = (
@@ -431,17 +436,18 @@ class AgentLoop:
                         ),
                     )
                 )
-            elif not response.tool_calls:
-                messages.append(
-                    ChatMessage(role=MessageRole.ASSISTANT, content=response.content)
-                )
-                turns.append(
+                _record_turn(
                     LoopTurn(
                         step_index=step_index,
                         response=response,
-                        tool_calls=[],
+                        tool_calls=list(response.tool_calls),
                         tool_results=[],
+                        delta_messages=messages[msg_start:],
                     )
+                )
+            elif not response.tool_calls:
+                messages.append(
+                    ChatMessage(role=MessageRole.ASSISTANT, content=response.content)
                 )
                 messages.append(
                     ChatMessage(
@@ -450,6 +456,15 @@ class AgentLoop:
                             "Please invoke a tool to make progress, or call finish "
                             "explicitly when the task is complete."
                         ),
+                    )
+                )
+                _record_turn(
+                    LoopTurn(
+                        step_index=step_index,
+                        response=response,
+                        tool_calls=[],
+                        tool_results=[],
+                        delta_messages=messages[msg_start:],
                     )
                 )
             else:
@@ -499,12 +514,13 @@ class AgentLoop:
                             name=result.tool_name,
                         )
                     )
-                turns.append(
+                _record_turn(
                     LoopTurn(
                         step_index=step_index,
                         response=response,
                         tool_calls=list(response.tool_calls),
                         tool_results=turn_results,
+                        delta_messages=messages[msg_start:],
                     )
                 )
                 if self._breaker is not None:

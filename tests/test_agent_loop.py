@@ -6,6 +6,7 @@ from agent_harness.llm import ContextOverflowError, ScriptedMockLLMClient
 from agent_harness.runtime.agent_loop import (
     AgentLoop,
     AgentLoopConfig,
+    LoopTurn,
     build_default_registry,
     make_post_edit_check_hook,
 )
@@ -406,3 +407,43 @@ def test_make_post_edit_check_hook(
         assert updated.output.startswith(initial_result.output)
         assert "post-edit check failed" in updated.output.lower()
         assert expected_substr in updated.output
+
+
+def test_agent_loop_on_turn_callback_receives_delta_messages() -> None:
+    llm = ScriptedMockLLMClient(
+        responses=[
+            LLMResponse(content="Thinking out loud"),
+            LLMResponse(
+                tool_calls=[ToolCall(id="c1", name="list_files", arguments={"path": "."})]
+            ),
+            LLMResponse(
+                tool_calls=[ToolCall(id="c2", name="finish", arguments={"summary": "Done"})]
+            ),
+        ]
+    )
+    recorded: list[LoopTurn] = []
+    with InMemoryFakeSandbox(initial_files={"a.py": b"x = 1\n"}) as sb:
+        result = AgentLoop(llm=llm, sandbox=sb, on_turn=recorded.append).run(
+            system_prompt="sys",
+            user_prompt="go",
+        )
+
+    assert result.status == RunStatus.COMPLETED
+    assert len(recorded) == 3
+    assert [t.step_index for t in recorded] == [0, 1, 2]
+    assert [m.role for m in recorded[0].delta_messages] == [
+        MessageRole.ASSISTANT,
+        MessageRole.USER,
+    ]
+    assert [m.role for m in recorded[1].delta_messages] == [
+        MessageRole.ASSISTANT,
+        MessageRole.TOOL,
+    ]
+    assert [m.role for m in recorded[2].delta_messages] == [
+        MessageRole.ASSISTANT,
+        MessageRole.TOOL,
+    ]
+    reconstructed = list(result.messages[:2])
+    for turn in recorded:
+        reconstructed.extend(turn.delta_messages)
+    assert reconstructed == result.messages
