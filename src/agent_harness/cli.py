@@ -33,6 +33,7 @@ from agent_harness.types import (
 )
 
 DEFAULT_DB_PATH = Path(".runtime_data/traces.db")
+DEFAULT_ENV_FILE = Path(__file__).resolve().parents[2] / ".env"
 DEFAULT_API_KEY_ENV = "OPENAI_API_KEY"
 DEFAULT_MODEL_ENV = "AGENT_HARNESS_MODEL"
 DEFAULT_BASE_URL_ENV = "OPENAI_BASE_URL"
@@ -96,6 +97,27 @@ def build_unified_diff(before: dict[str, bytes], after: dict[str, bytes]) -> str
             )
         )
     return "".join(diff_chunks)
+
+
+def load_dotenv(env_path: Path) -> None:
+    if not env_path.exists() or env_path.is_symlink() or not env_path.is_file():
+        return
+    for line in env_path.read_text(encoding="utf-8").splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if stripped.startswith("export "):
+            stripped = stripped.removeprefix("export ").strip()
+        if "=" not in stripped:
+            continue
+        raw_key, raw_val = stripped.split("=", 1)
+        key = raw_key.strip()
+        if not key:
+            continue
+        val = raw_val.strip()
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in {"'", '"'}:
+            val = val[1:-1]
+        os.environ.setdefault(key, val)
 
 
 def default_confirm_sync(prompt: str) -> bool:
@@ -208,7 +230,10 @@ def _cmd_run(
     llm_client: LLMClient | None = None,
     sandbox: SandboxProtocol | None = None,
     confirm_sync: ConfirmSyncFn = default_confirm_sync,
+    env_file: Path | None = None,
 ) -> int:
+    if env_file is not None:
+        load_dotenv(env_file)
     model: str | None = args.model or os.environ.get(DEFAULT_MODEL_ENV)
     if not model:
         err.write(f"Model is required (pass -m/--model or set ${DEFAULT_MODEL_ENV}).\n")
@@ -548,7 +573,7 @@ def main(
     args = build_parser().parse_args(list(argv) if argv is not None else None)
 
     if args.command == "run":
-        return _cmd_run(args, out=stdout, err=stderr)
+        return _cmd_run(args, out=stdout, err=stderr, env_file=DEFAULT_ENV_FILE)
     if args.command == "list":
         return _cmd_list(args, out=stdout)
     if args.command == "show":

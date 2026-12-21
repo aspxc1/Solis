@@ -19,6 +19,7 @@ from agent_harness.cli import (
     build_parser,
     collect_workspace_files,
     default_confirm_sync,
+    load_dotenv,
     main,
     sync_workspace_files,
 )
@@ -628,3 +629,85 @@ def test_cmd_run_blocked_sync_returns_error_without_traceback(tmp_path: Path) ->
         assert len(runs) == 1
         assert runs[0].status == RunStatus.COMPLETED
         assert "LEAK=1" in runs[0].final_diff
+
+
+def test_load_dotenv_parses_and_preserves_shell_env(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    env_path = tmp_path / ".env"
+    env_path.write_text(
+        "\n".join(
+            [
+                "# comment line",
+                "",
+                "DOTENV_PLAIN=hello",
+                'DOTENV_DOUBLE="with spaces"',
+                "DOTENV_SINGLE='single value'",
+                "export DOTENV_EXPORT=from_export",
+                "DOTENV_EXISTING=from_file",
+                "NO_EQUALS_LINE",
+                "=missing_key",
+                f"{DEFAULT_MODEL_ENV}=dotenv-model",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    for key in (
+        "DOTENV_PLAIN",
+        "DOTENV_DOUBLE",
+        "DOTENV_SINGLE",
+        "DOTENV_EXPORT",
+        DEFAULT_MODEL_ENV,
+    ):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("DOTENV_EXISTING", "from_shell")
+
+    load_dotenv(tmp_path / "missing.env")
+    load_dotenv(env_path)
+
+    assert os.environ["DOTENV_PLAIN"] == "hello"
+    assert os.environ["DOTENV_DOUBLE"] == "with spaces"
+    assert os.environ["DOTENV_SINGLE"] == "single value"
+    assert os.environ["DOTENV_EXPORT"] == "from_export"
+    assert os.environ["DOTENV_EXISTING"] == "from_shell"
+    assert os.environ[DEFAULT_MODEL_ENV] == "dotenv-model"
+
+    symlink_target = tmp_path / "real.env"
+    symlink_target.write_text("DOTENV_SYMLINK=nope\n", encoding="utf-8")
+    symlink_path = tmp_path / "link.env"
+    monkeypatch.delenv("DOTENV_SYMLINK", raising=False)
+    if _try_symlink(symlink_path, symlink_target):
+        load_dotenv(symlink_path)
+        assert "DOTENV_SYMLINK" not in os.environ
+
+    monkeypatch.delenv(DEFAULT_MODEL_ENV, raising=False)
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    db_path = tmp_path / "traces.db"
+    parser = build_parser()
+    args = parser.parse_args(["run", "Done", "-w", str(workspace), "--db", str(db_path)])
+    llm = ScriptedMockLLMClient(
+        [
+            LLMResponse(
+                tool_calls=[ToolCall(id="c1", name="finish", arguments={"summary": "All set"})],
+            )
+        ]
+    )
+    assert (
+        _cmd_run(
+            args,
+            out=io.StringIO(),
+            err=io.StringIO(),
+            llm_client=llm,
+            sandbox=InMemoryFakeSandbox(),
+            env_file=env_path,
+        )
+        == 0
+    )
+    with TraceStore(db_path) as store:
+        runs = store.list_runs()
+        assert len(runs) == 1
+        assert runs[0].model == "dotenv-model"
