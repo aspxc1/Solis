@@ -49,6 +49,7 @@ CREATE TABLE IF NOT EXISTS runs (
     parent_run_id TEXT,
     forked_from_step INTEGER,
     total_tokens INTEGER NOT NULL DEFAULT 0,
+    final_diff TEXT NOT NULL DEFAULT '',
     started_at TEXT NOT NULL,
     finished_at TEXT
 );
@@ -106,6 +107,7 @@ def _row_to_run(row: sqlite3.Row) -> RunRecord:
             int(row["forked_from_step"]) if row["forked_from_step"] is not None else None
         ),
         total_tokens=int(row["total_tokens"]),
+        final_diff=str(row["final_diff"]),
         started_at=datetime.fromisoformat(str(row["started_at"])),
         finished_at=(
             datetime.fromisoformat(str(raw_finished)) if raw_finished is not None else None
@@ -276,8 +278,8 @@ class TraceStore:
                 INSERT INTO runs (
                     run_id, model, image_id, system_prompt, temperature, status,
                     breaker_reason, parent_run_id, forked_from_step, total_tokens,
-                    started_at, finished_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    final_diff, started_at, finished_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     run.run_id,
@@ -290,6 +292,7 @@ class TraceStore:
                     run.parent_run_id,
                     run.forked_from_step,
                     run.total_tokens,
+                    run.final_diff,
                     run.started_at.isoformat(),
                     run.finished_at.isoformat() if run.finished_at is not None else None,
                 ),
@@ -351,22 +354,39 @@ class TraceStore:
         status: RunStatus,
         breaker_reason: BreakerReason | None = None,
         finished_at: datetime | None = None,
+        final_diff: str | None = None,
     ) -> None:
         resolved_finished_at = finished_at if finished_at is not None else datetime.now(UTC)
         with self._write_transaction() as conn:
-            cursor = conn.execute(
-                """
-                UPDATE runs
-                SET status = ?, breaker_reason = ?, finished_at = ?
-                WHERE run_id = ?
-                """,
-                (
-                    status.value,
-                    breaker_reason.value if breaker_reason is not None else None,
-                    resolved_finished_at.isoformat(),
-                    run_id,
-                ),
-            )
+            if final_diff is not None:
+                cursor = conn.execute(
+                    """
+                    UPDATE runs
+                    SET status = ?, breaker_reason = ?, finished_at = ?, final_diff = ?
+                    WHERE run_id = ?
+                    """,
+                    (
+                        status.value,
+                        breaker_reason.value if breaker_reason is not None else None,
+                        resolved_finished_at.isoformat(),
+                        final_diff,
+                        run_id,
+                    ),
+                )
+            else:
+                cursor = conn.execute(
+                    """
+                    UPDATE runs
+                    SET status = ?, breaker_reason = ?, finished_at = ?
+                    WHERE run_id = ?
+                    """,
+                    (
+                        status.value,
+                        breaker_reason.value if breaker_reason is not None else None,
+                        resolved_finished_at.isoformat(),
+                        run_id,
+                    ),
+                )
             if cursor.rowcount == 0:
                 raise KeyError(run_id)
 

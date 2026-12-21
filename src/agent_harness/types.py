@@ -168,6 +168,7 @@ class RunRecord(_StrictModel):
     parent_run_id: str | None = None
     forked_from_step: int | None = Field(default=None, ge=0)
     total_tokens: int = Field(default=0, ge=0)
+    final_diff: str = ""
     started_at: datetime
     finished_at: datetime | None = None
 

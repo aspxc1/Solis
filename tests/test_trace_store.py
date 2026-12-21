@@ -113,7 +113,12 @@ def test_trace_store_run_step_message_round_trip(tmp_path: Path) -> None:
         store.create_run(run1, initial_messages=initial_msgs)
         store.append_step(step0)
         store.append_step(step1)
-        store.finish_run(run1.run_id, status=RunStatus.COMPLETED, finished_at=t2)
+        store.finish_run(
+            run1.run_id,
+            status=RunStatus.COMPLETED,
+            finished_at=t2,
+            final_diff="--- a/app.py\n+++ b/app.py\n",
+        )
         store.create_run(run2)
         store.finish_run(
             run2.run_id,
@@ -125,6 +130,7 @@ def test_trace_store_run_step_message_round_trip(tmp_path: Path) -> None:
         assert loaded2 is not None
         assert loaded2.status == RunStatus.BREAKER_TRIPPED
         assert loaded2.breaker_reason == BreakerReason.MAX_STEPS
+        assert loaded2.final_diff == ""
 
         assert store.get_run("missing") is None
         with pytest.raises(KeyError):
@@ -135,6 +141,7 @@ def test_trace_store_run_step_message_round_trip(tmp_path: Path) -> None:
         assert loaded.status == RunStatus.COMPLETED
         assert loaded.breaker_reason is None
         assert loaded.total_tokens == 43
+        assert loaded.final_diff == "--- a/app.py\n+++ b/app.py\n"
         assert loaded.finished_at == t2
 
         listed_all = store.list_runs()

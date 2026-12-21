@@ -17,6 +17,9 @@ dependencies = [
     "uvicorn>=0.32",
 ]
 
+[project.scripts]
+harness = "agent_harness.cli:main"
+
 [dependency-groups]
 dev = [
     "mypy>=1.13",
