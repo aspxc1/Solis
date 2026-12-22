@@ -12,6 +12,8 @@ from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from typing import TextIO
 
+from docker.errors import DockerException
+
 from agent_harness.llm import LLMClient, OpenAICompatibleClient
 from agent_harness.runtime.agent_loop import (
     AgentLoop,
@@ -44,13 +46,22 @@ DEFAULT_SYSTEM_PROMPT = (
     "and call finish when the task is complete."
 )
 DEFAULT_POST_EDIT_CHECKS: dict[str, list[str]] = {
-    ".py": ["python", "-m", "py_compile", "{path}"],
+    ".py": [
+        "python",
+        "-c",
+        (
+            "import py_compile, sys; "
+            "py_compile.compile(sys.argv[1], cfile='/tmp/_py_compile.pyc', doraise=True)"
+        ),
+        "{path}",
+    ],
     ".json": ["python", "-m", "json.tool", "{path}", "/dev/null"],
 }
 FORBIDDEN_SYNC_DIRS: frozenset[str] = frozenset({".git", ".vscode", ".idea"})
-SEED_SKIP_DIRS: frozenset[str] = FORBIDDEN_SYNC_DIRS | frozenset(
+CACHE_SKIP_DIRS: frozenset[str] = frozenset(
     {".venv", "__pycache__", "node_modules", ".pytest_cache", ".mypy_cache", ".ruff_cache"}
 )
+SEED_SKIP_DIRS: frozenset[str] = FORBIDDEN_SYNC_DIRS | CACHE_SKIP_DIRS
 
 ConfirmSyncFn = Callable[[str], bool]
 
@@ -72,6 +83,27 @@ def is_env_filename(name: str) -> bool:
     return name == ".env" or name.startswith(".env.")
 
 
+def _is_binary(data: bytes | None) -> bool:
+    if data is None:
+        return False
+    if b"\x00" in data:
+        return True
+    try:
+        data.decode("utf-8")
+    except UnicodeDecodeError:
+        return True
+    return False
+
+
+def _filter_cache_files(files: dict[str, bytes]) -> dict[str, bytes]:
+    filtered: dict[str, bytes] = {}
+    for path, data in files.items():
+        if any(part in CACHE_SKIP_DIRS for part in PurePosixPath(path).parts[:-1]):
+            continue
+        filtered[path] = data
+    return filtered
+
+
 def build_unified_diff(before: dict[str, bytes], after: dict[str, bytes]) -> str:
     diff_chunks: list[str] = []
     for path in sorted(set(before) | set(after)):
@@ -79,17 +111,12 @@ def build_unified_diff(before: dict[str, bytes], after: dict[str, bytes]) -> str
         new_bytes = after.get(path)
         if old_bytes == new_bytes:
             continue
-        old_lines = (
-            old_bytes.decode("utf-8", errors="replace").splitlines(keepends=True)
-            if old_bytes is not None
-            else []
-        )
-        new_lines = (
-            new_bytes.decode("utf-8", errors="replace").splitlines(keepends=True)
-            if new_bytes is not None
-            else []
-        )
-        diff_chunks.extend(
+        if _is_binary(old_bytes) or _is_binary(new_bytes):
+            diff_chunks.append(f"Binary files a/{path} and b/{path} differ\n")
+            continue
+        old_lines = old_bytes.decode("utf-8").splitlines(keepends=True) if old_bytes else []
+        new_lines = new_bytes.decode("utf-8").splitlines(keepends=True) if new_bytes else []
+        chunks = list(
             difflib.unified_diff(
                 old_lines,
                 new_lines,
@@ -97,6 +124,10 @@ def build_unified_diff(before: dict[str, bytes], after: dict[str, bytes]) -> str
                 tofile=f"b/{path}",
             )
         )
+        if chunks:
+            diff_chunks.extend(chunks)
+            if not chunks[-1].endswith("\n"):
+                diff_chunks.append("\n")
     return "".join(diff_chunks)
 
 
@@ -279,74 +310,81 @@ def _cmd_run(
     ]
 
     with TraceStore(args.db) as store:
-        with active_sandbox:
-            active_sandbox.seed_files(before_files)
-            store.create_run(
-                RunRecord(
-                    run_id=run_id,
-                    model=model,
-                    image_id=active_sandbox.image_id,
-                    system_prompt=system_prompt,
-                    started_at=datetime.now(UTC),
-                ),
-                initial_messages=initial_messages,
-            )
-
-            def on_turn(turn: LoopTurn) -> None:
-                usage = turn.response.usage
-                error_text = (
-                    "; ".join(turn.response.raw_tool_call_errors)
-                    if turn.response.raw_tool_call_errors
-                    else None
-                )
-                store.append_step(
-                    StepRecord(
+        try:
+            with active_sandbox:
+                active_sandbox.seed_files(before_files)
+                store.create_run(
+                    RunRecord(
                         run_id=run_id,
-                        step_index=turn.step_index,
-                        messages=turn.delta_messages,
-                        tool_calls=turn.tool_calls,
-                        tool_results=turn.tool_results,
-                        prompt_tokens=usage.prompt_tokens if usage is not None else 0,
-                        completion_tokens=usage.completion_tokens if usage is not None else 0,
-                        latency_ms=turn.response.latency_ms,
-                        error_text=error_text,
+                        model=model,
+                        image_id=active_sandbox.image_id,
+                        system_prompt=system_prompt,
+                        started_at=datetime.now(UTC),
+                    ),
+                    initial_messages=initial_messages,
+                )
+
+                def on_turn(turn: LoopTurn) -> None:
+                    usage = turn.response.usage
+                    error_text = (
+                        "; ".join(turn.response.raw_tool_call_errors)
+                        if turn.response.raw_tool_call_errors
+                        else None
                     )
+                    store.append_step(
+                        StepRecord(
+                            run_id=run_id,
+                            step_index=turn.step_index,
+                            messages=turn.delta_messages,
+                            tool_calls=turn.tool_calls,
+                            tool_results=turn.tool_results,
+                            prompt_tokens=usage.prompt_tokens if usage is not None else 0,
+                            completion_tokens=usage.completion_tokens if usage is not None else 0,
+                            latency_ms=turn.response.latency_ms,
+                            error_text=error_text,
+                        )
+                    )
+
+                loop = AgentLoop(
+                    llm=active_llm,
+                    sandbox=active_sandbox,
+                    config=AgentLoopConfig(model=model),
+                    post_tool_hook=post_tool_hook,
+                    breaker=breaker,
+                    on_turn=on_turn,
                 )
 
-            loop = AgentLoop(
-                llm=active_llm,
-                sandbox=active_sandbox,
-                config=AgentLoopConfig(model=model),
-                post_tool_hook=post_tool_hook,
-                breaker=breaker,
-                on_turn=on_turn,
-            )
-
-            try:
-                result = loop.run(system_prompt=system_prompt, user_prompt=args.prompt)
-                after_files = active_sandbox.export_files()
-                final_diff = build_unified_diff(before_files, after_files)
-                store.finish_run(
-                    run_id,
-                    status=result.status,
-                    breaker_reason=result.breaker_reason,
-                    final_diff=final_diff,
-                )
-            except Exception as exc:
-                best_effort_diff = ""
                 try:
-                    best_effort_diff = build_unified_diff(
-                        before_files, active_sandbox.export_files()
+                    result = loop.run(system_prompt=system_prompt, user_prompt=args.prompt)
+                    after_files = _filter_cache_files(active_sandbox.export_files())
+                    final_diff = build_unified_diff(before_files, after_files)
+                    store.finish_run(
+                        run_id,
+                        status=result.status,
+                        breaker_reason=result.breaker_reason,
+                        final_diff=final_diff,
                     )
-                except Exception:
+                except Exception as exc:
                     best_effort_diff = ""
-                store.finish_run(
-                    run_id,
-                    status=RunStatus.FAILED,
-                    final_diff=best_effort_diff,
-                )
-                err.write(f"Run {run_id} failed: {exc}\n")
-                return 1
+                    try:
+                        best_effort_diff = build_unified_diff(
+                            before_files,
+                            _filter_cache_files(active_sandbox.export_files()),
+                        )
+                    except Exception:
+                        best_effort_diff = ""
+                    store.finish_run(
+                        run_id,
+                        status=RunStatus.FAILED,
+                        final_diff=best_effort_diff,
+                    )
+                    err.write(f"Run {run_id} failed: {exc}\n")
+                    return 1
+        except DockerException as exc:
+            err.write(
+                f"Docker daemon is not reachable — is Docker Desktop running? ({exc})\n"
+            )
+            return 1
 
     changed_paths = [
         path
@@ -479,8 +517,12 @@ def _cmd_show(args: argparse.Namespace, *, out: TextIO, err: TextIO) -> int:
     return 0
 
 
-def _cmd_prune(args: argparse.Namespace, *, out: TextIO) -> int:
-    containers, volumes = prune_orphans(run_id=args.run_id)
+def _cmd_prune(args: argparse.Namespace, *, out: TextIO, err: TextIO) -> int:
+    try:
+        containers, volumes = prune_orphans(run_id=args.run_id)
+    except DockerException as exc:
+        err.write(f"Docker daemon is not reachable — is Docker Desktop running? ({exc})\n")
+        return 1
     out.write(f"Removed {containers} container(s) and {volumes} volume(s).\n")
     return 0
 
@@ -580,5 +622,5 @@ def main(
     if args.command == "show":
         return _cmd_show(args, out=stdout, err=stderr)
     if args.command == "prune":
-        return _cmd_prune(args, out=stdout)
+        return _cmd_prune(args, out=stdout, err=stderr)
     raise ValueError(f"Unknown command: {args.command!r}")

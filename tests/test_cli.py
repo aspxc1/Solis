@@ -413,7 +413,17 @@ def test_cmd_run_completed_patch_only_and_incomplete_prompt(tmp_path: Path) -> N
         )
         == 0
     )
-    assert sb_complete.exec_history == [["python", "-m", "py_compile", "app.py"]]
+    assert sb_complete.exec_history == [
+        [
+            "python",
+            "-c",
+            (
+                "import py_compile, sys; "
+                "py_compile.compile(sys.argv[1], cfile='/tmp/_py_compile.pyc', doraise=True)"
+            ),
+            "app.py",
+        ]
+    ]
     assert (ws_complete / "app.py").read_text(encoding="utf-8") == "v2\n"
 
     ws_patch_only = tmp_path / "ws_patch_only"
