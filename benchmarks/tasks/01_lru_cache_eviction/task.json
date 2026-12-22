@@ -1,9 +1,0 @@
-{
-  "task_id": "01_lru_cache_eviction",
-  "title": "Fix LRU Cache Eviction and Recency Promotion",
-  "difficulty": "easy",
-  "prompt": "Fix the bugs in `lru_cache.py` so `LRUCache` strictly maintains Least-Recently-Used eviction order on both `get()` and `put()`, updates existing keys without spurious evictions at capacity, and passes `test_public.py`.",
-  "entrypoint_files": ["lru_cache.py"],
-  "public_test_file": "test_public.py",
-  "hidden_test_file": "test_hidden.py"
-}

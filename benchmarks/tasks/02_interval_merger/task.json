@@ -1,9 +1,0 @@
-{
-  "task_id": "02_interval_merger",
-  "title": "Fix Interval Merging for Unsorted, Touching, and Nested Ranges",
-  "difficulty": "easy",
-  "prompt": "Fix `merge_intervals` in `intervals.py` so it handles unsorted intervals, merges touching boundaries like (1, 3) and (3, 5), preserves outer bounds on nested intervals, validates start <= end, and passes `test_public.py`.",
-  "entrypoint_files": ["intervals.py"],
-  "public_test_file": "test_public.py",
-  "hidden_test_file": "test_hidden.py"
-}

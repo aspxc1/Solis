@@ -1,9 +1,0 @@
-{
-  "task_id": "12_wal_kv_store",
-  "title": "Fix Append-Only WAL Key-Value Store Recovery, Tombstones, and Atomic Compaction",
-  "difficulty": "hard",
-  "prompt": "Fix `WALKeyValueStore` in `wal_store.py` so `delete` persists tombstones across crash recovery, `recover` safely discards a torn/truncated trailing WAL frame while raising `WALCorruptionError` on mid-log corruption, `compact` atomically replaces the WAL file without data loss, and `test_public.py` passes.",
-  "entrypoint_files": ["wal_store.py"],
-  "public_test_file": "test_public.py",
-  "hidden_test_file": "test_hidden.py"
-}

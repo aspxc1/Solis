@@ -1,9 +1,0 @@
-{
-  "task_id": "09_cron_next_tick",
-  "title": "Fix 5-Field Cron Next-Tick Scheduler and Leap-Year/Day-of-Week Semantics",
-  "difficulty": "hard",
-  "prompt": "Fix `next_tick` in `cron.py` so it always returns a tick strictly after `after`, uses standard cron weekday numbering (0 or 7 = Sunday, 1 = Monday .. 6 = Saturday) with Vixie DOM/DOW OR semantics when both are restricted, rolls across month-ends and leap years (e.g. Feb 29), rejects impossible schedules, and passes `test_public.py`.",
-  "entrypoint_files": ["cron.py"],
-  "public_test_file": "test_public.py",
-  "hidden_test_file": "test_hidden.py"
-}

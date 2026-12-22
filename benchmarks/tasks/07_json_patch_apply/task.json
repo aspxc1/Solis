@@ -1,9 +1,0 @@
-{
-  "task_id": "07_json_patch_apply",
-  "title": "Fix RFC-6902 JSON Patch Atomicity and JSON Pointer Unescaping",
-  "difficulty": "medium",
-  "prompt": "Fix `apply_json_patch` in `json_patch.py` so patches are applied atomically without mutating the input document on failure, JSON Pointer tokens unescape `~1` before `~0`, array bounds/append (`-`) and `test`/`move`/`copy` operations are handled properly, and `test_public.py` passes.",
-  "entrypoint_files": ["json_patch.py"],
-  "public_test_file": "test_public.py",
-  "hidden_test_file": "test_hidden.py"
-}

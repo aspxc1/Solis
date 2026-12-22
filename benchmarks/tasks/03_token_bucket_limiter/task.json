@@ -1,9 +1,0 @@
-{
-  "task_id": "03_token_bucket_limiter",
-  "title": "Fix Token Bucket Rate Limiter Fractional Refill and Cap",
-  "difficulty": "medium",
-  "prompt": "Fix `TokenBucketLimiter` in `rate_limiter.py` so it clamps refilled tokens to `capacity`, preserves sub-token fractional accrual across rapid calls, guards against backward clock jumps, and passes `test_public.py`.",
-  "entrypoint_files": ["rate_limiter.py"],
-  "public_test_file": "test_public.py",
-  "hidden_test_file": "test_hidden.py"
-}

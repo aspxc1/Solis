@@ -1,9 +1,0 @@
-{
-  "task_id": "08_csv_rfc4180_parser",
-  "title": "Fix RFC-4180 CSV Parser for Quoted Escapes and Embedded Newlines",
-  "difficulty": "medium",
-  "prompt": "Fix `parse_csv` in `csv_parser.py` to properly parse RFC-4180 CSV records including quoted fields with commas, doubled `\"\"` escaped quotes, embedded newlines inside quotes, CRLF/LF line endings, and strict quote validation so `test_public.py` passes.",
-  "entrypoint_files": ["csv_parser.py"],
-  "public_test_file": "test_public.py",
-  "hidden_test_file": "test_hidden.py"
-}

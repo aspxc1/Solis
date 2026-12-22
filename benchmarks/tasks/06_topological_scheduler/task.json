@@ -1,9 +1,0 @@
-{
-  "task_id": "06_topological_scheduler",
-  "title": "Fix Deterministic Lexicographical Topological Scheduler and Cycle Detection",
-  "difficulty": "medium",
-  "prompt": "Fix `schedule_tasks` in `scheduler.py` so it includes prerequisite nodes not listed as top-level keys, breaks ties lexicographically using a min-heap, raises `CycleError` on any dependency cycle (including self-loops), and passes `test_public.py`.",
-  "entrypoint_files": ["scheduler.py"],
-  "public_test_file": "test_public.py",
-  "hidden_test_file": "test_hidden.py"
-}

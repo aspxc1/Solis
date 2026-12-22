@@ -3,7 +3,7 @@ from __future__ import annotations
 import re
 from datetime import datetime
 from enum import StrEnum
-from typing import Any, Literal
+from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -35,16 +35,6 @@ class BreakerReason(StrEnum):
     OSCILLATION_LOOP = "oscillation_loop"
     CONSECUTIVE_TOOL_ERRORS = "consecutive_tool_errors"
     CONTEXT_OVERFLOW = "context_overflow"
-
-
-class FailureCategory(StrEnum):
-    PASSED = "passed"
-    WRONG_PATCH_HIDDEN_FAIL = "wrong_patch_hidden_fail"
-    BREAKER_LOOP = "breaker_loop"
-    BREAKER_MAX_STEPS = "breaker_max_steps"
-    SANDBOX_TIMEOUT = "sandbox_timeout"
-    INVALID_TOOL_JSON = "invalid_tool_json"
-    RUNTIME_ERROR = "runtime_error"
 
 
 class MessageRole(StrEnum):
@@ -202,51 +192,3 @@ class ForkOverrides(_StrictModel):
     temperature: float | None = Field(default=None, ge=0.0, le=2.0)
     injected_user_hint: str | None = None
     max_steps: int | None = Field(default=None, ge=1)
-
-
-class BenchmarkTask(_StrictModel):
-    task_id: str = Field(min_length=1)
-    title: str = Field(min_length=1)
-    difficulty: Literal["easy", "medium", "hard"]
-    prompt: str = Field(min_length=1)
-    entrypoint_files: list[str] = Field(min_length=1)
-    public_test_file: str = "test_public.py"
-    hidden_test_file: str = "test_hidden.py"
-
-
-class EvalSweepRecord(_StrictModel):
-    sweep_id: str = Field(min_length=1)
-    name: str = Field(min_length=1)
-    model: str = Field(min_length=1)
-    config: dict[str, Any] = Field(default_factory=dict)
-    created_at: datetime
-
-
-class EvalResultRecord(_StrictModel):
-    sweep_id: str = Field(min_length=1)
-    task_id: str = Field(min_length=1)
-    attempt_index: int = Field(ge=0)
-    run_id: str = Field(min_length=1)
-    passed: bool
-    hidden_tests_passed: int = Field(ge=0)
-    hidden_tests_total: int = Field(ge=0)
-    steps_used: int = Field(ge=0)
-    failure_category: FailureCategory
-
-    @model_validator(mode="after")
-    def _check_test_counts(self) -> EvalResultRecord:
-        if self.hidden_tests_passed > self.hidden_tests_total:
-            raise ValueError(
-                "hidden_tests_passed cannot exceed hidden_tests_total "
-                f"({self.hidden_tests_passed} > {self.hidden_tests_total})"
-            )
-        return self
-
-
-class SweepComparison(_StrictModel):
-    baseline_sweep_id: str = Field(min_length=1)
-    candidate_sweep_id: str = Field(min_length=1)
-    regressions: list[str] = Field(default_factory=list)
-    improvements: list[str] = Field(default_factory=list)
-    avg_steps_delta: float
-    pass_at_1_delta: float

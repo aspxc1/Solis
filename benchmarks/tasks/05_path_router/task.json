@@ -1,9 +1,0 @@
-{
-  "task_id": "05_path_router",
-  "title": "Fix HTTP Path Router Specificity and Trailing Slash Normalization",
-  "difficulty": "medium",
-  "prompt": "Fix `PathRouter` in `router.py` so static segments take priority over `:param` segments, `:param` segments take priority over trailing `*wildcard` segments regardless of registration order, trailing slashes normalize consistently, and `test_public.py` passes.",
-  "entrypoint_files": ["router.py"],
-  "public_test_file": "test_public.py",
-  "hidden_test_file": "test_hidden.py"
-}

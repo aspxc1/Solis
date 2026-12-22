@@ -6,15 +6,11 @@ import pytest
 from pydantic import ValidationError
 
 from agent_harness.types import (
-    BenchmarkTask,
     BreakerConfig,
     BreakerReason,
     BreakerVerdict,
     ChatMessage,
-    EvalResultRecord,
-    EvalSweepRecord,
     ExecResult,
-    FailureCategory,
     ForkOverrides,
     LLMResponse,
     MessageRole,
@@ -22,7 +18,6 @@ from agent_harness.types import (
     RunStatus,
     SnapshotArtifact,
     StepRecord,
-    SweepComparison,
     TokenUsage,
     ToolCall,
     ToolDefinition,
@@ -86,26 +81,13 @@ def test_breaker_verdict_consistency_validator() -> None:
         BreakerVerdict(tripped=False, reason=BreakerReason.TOKEN_LIMIT_EXCEEDED)
 
 
-def test_token_usage_and_eval_result_validation() -> None:
+def test_token_usage_validation() -> None:
     usage = TokenUsage(prompt_tokens=120, completion_tokens=30, cached_prompt_tokens=64)
     assert usage.total_tokens == 150
     assert usage.cached_prompt_tokens == 64
 
     with pytest.raises(ValidationError):
         TokenUsage(prompt_tokens=-1, completion_tokens=0)
-
-    with pytest.raises(ValidationError):
-        EvalResultRecord(
-            sweep_id="sweep-1",
-            task_id="01_lru_cache_eviction",
-            attempt_index=0,
-            run_id="run-1",
-            passed=False,
-            hidden_tests_passed=5,
-            hidden_tests_total=4,
-            steps_used=3,
-            failure_category=FailureCategory.WRONG_PATCH_HIDDEN_FAIL,
-        )
 
 
 def test_full_run_and_step_json_round_trip() -> None:
@@ -171,33 +153,6 @@ def test_remaining_schemas_reject_extra_fields() -> None:
 
     overrides = ForkOverrides(injected_user_hint="Check edge case")
     assert overrides.injected_user_hint == "Check edge case"
-
-    task = BenchmarkTask(
-        task_id="01_lru_cache_eviction",
-        title="LRU Cache Eviction",
-        difficulty="easy",
-        prompt="Fix the cache.",
-        entrypoint_files=["lru_cache.py"],
-    )
-    assert task.hidden_test_file == "test_hidden.py"
-
-    sweep = EvalSweepRecord(
-        sweep_id="sw-1",
-        name="baseline",
-        model="gpt-4o-mini",
-        created_at=datetime(2026, 11, 22, 12, 0, 0, tzinfo=UTC),
-    )
-    assert sweep.config == {}
-
-    comp = SweepComparison(
-        baseline_sweep_id="sw-1",
-        candidate_sweep_id="sw-2",
-        regressions=[],
-        improvements=["01_lru_cache_eviction"],
-        avg_steps_delta=-1.5,
-        pass_at_1_delta=0.25,
-    )
-    assert comp.improvements == ["01_lru_cache_eviction"]
 
     tool_def = ToolDefinition(
         name="read_file",

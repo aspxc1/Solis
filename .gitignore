@@ -17,4 +17,5 @@ exports/
 .env
 .idea/
 docs/
+benchmarks/
 AGENTS.md

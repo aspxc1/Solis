@@ -1,9 +1,0 @@
-{
-  "task_id": "11_mini_template_engine",
-  "title": "Fix Recursive Block Parsing, Auto-Escaping, and Loop Scoping in Template Engine",
-  "difficulty": "hard",
-  "prompt": "Fix `render_template` in `template_engine.py` to support nested `{% if %}...{% else %}...{% endif %}` and `{% for x in xs %}...{% endfor %}` blocks, dotted expression resolution, HTML escaping when `autoescape=True`, strict `TemplateError` on missing variables or malformed syntax, and pass `test_public.py`.",
-  "entrypoint_files": ["template_engine.py"],
-  "public_test_file": "test_public.py",
-  "hidden_test_file": "test_hidden.py"
-}
