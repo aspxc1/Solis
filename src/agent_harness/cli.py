@@ -32,8 +32,9 @@ from agent_harness.types import (
     StepRecord,
 )
 
-DEFAULT_DB_PATH = Path(".runtime_data/traces.db")
-DEFAULT_ENV_FILE = Path(__file__).resolve().parents[2] / ".env"
+_HARNESS_ROOT = Path(__file__).resolve().parents[2]
+DEFAULT_DB_PATH = _HARNESS_ROOT / ".runtime_data" / "traces.db"
+DEFAULT_ENV_FILE = _HARNESS_ROOT / ".env"
 DEFAULT_API_KEY_ENV = "OPENAI_API_KEY"
 DEFAULT_MODEL_ENV = "AGENT_HARNESS_MODEL"
 DEFAULT_BASE_URL_ENV = "OPENAI_BASE_URL"
