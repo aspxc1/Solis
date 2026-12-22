@@ -1,4 +1,4 @@
-# Coding Agent Runtime & Eval Harness
+# Coding Agent Harness
 
 A hardened Docker coding-agent runtime, provider-hardened OpenAI-compatible client, circuit breakers, SQLite WAL trace store, and CLI (`harness`) built in Python 3.12+ and Docker.
 
