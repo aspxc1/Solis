@@ -465,3 +465,13 @@ def test_prune_orphans_removes_leaked_container_and_volume() -> None:
         )
     finally:
         prune_orphans(docker_client, run_id=run_id)
+
+
+def test_fake_sandbox_read_bytes_preserves_raw_content() -> None:
+    raw = b"alpha\r\nbeta\r\n"
+    with InMemoryFakeSandbox(initial_files={"note.txt": raw}) as sb:
+        assert sb.read_bytes("note.txt") == raw
+        with pytest.raises(FileNotFoundError):
+            sb.read_bytes("missing.txt")
+        with pytest.raises(UnsafePathError):
+            sb.read_bytes("../escape.txt")

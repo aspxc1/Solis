@@ -22,7 +22,13 @@ from agent_harness.runtime.agent_loop import (
     make_post_edit_check_hook,
 )
 from agent_harness.runtime.breakers import CircuitBreaker
-from agent_harness.runtime.paths import UnsafePathError, normalize_workspace_path
+from agent_harness.runtime.paths import (
+    PROTECTED_WORKSPACE_DIRS,
+    UnsafePathError,
+    is_env_filename,
+    normalize_workspace_path,
+    validate_writable_workspace_path,
+)
 from agent_harness.runtime.sandbox import DockerSandbox, SandboxProtocol, prune_orphans
 from agent_harness.runtime.trace_store import TraceStore
 from agent_harness.types import (
@@ -57,7 +63,7 @@ DEFAULT_POST_EDIT_CHECKS: dict[str, list[str]] = {
     ],
     ".json": ["python", "-m", "json.tool", "{path}", "/dev/null"],
 }
-FORBIDDEN_SYNC_DIRS: frozenset[str] = frozenset({".git", ".vscode", ".idea"})
+FORBIDDEN_SYNC_DIRS: frozenset[str] = PROTECTED_WORKSPACE_DIRS
 CACHE_SKIP_DIRS: frozenset[str] = frozenset(
     {".venv", "__pycache__", "node_modules", ".pytest_cache", ".mypy_cache", ".ruff_cache"}
 )
@@ -77,10 +83,6 @@ class SyncSummary:
     @property
     def changed_count(self) -> int:
         return len(self.added) + len(self.modified) + len(self.deleted)
-
-
-def is_env_filename(name: str) -> bool:
-    return name == ".env" or name.startswith(".env.")
 
 
 def _is_binary(data: bytes | None) -> bool:
@@ -195,14 +197,9 @@ def collect_workspace_files(root: Path) -> dict[str, bytes]:
 
 
 def _validate_sync_target(root: Path, raw_path: str) -> tuple[str, Path]:
-    norm = normalize_workspace_path(raw_path)
-    parts = PurePosixPath(norm).parts
-    for part in parts:
-        if part in FORBIDDEN_SYNC_DIRS or is_env_filename(part):
-            raise UnsafePathError(f"Refusing to sync protected path: {raw_path!r}")
-
+    norm = validate_writable_workspace_path(raw_path)
     current = root
-    for part in parts:
+    for part in PurePosixPath(norm).parts:
         current = current / part
         if current.is_symlink():
             raise UnsafePathError(f"Refusing to traverse or overwrite symlink: {norm!r}")

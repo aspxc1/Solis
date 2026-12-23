@@ -6,10 +6,13 @@ from agent_harness.llm import ContextOverflowError, ScriptedMockLLMClient
 from agent_harness.runtime.agent_loop import (
     AgentLoop,
     AgentLoopConfig,
+    EditFileArgs,
     LoopTurn,
+    _handle_edit_file,
     build_default_registry,
     make_post_edit_check_hook,
 )
+from agent_harness.runtime.paths import UnsafePathError
 from agent_harness.runtime.sandbox import InMemoryFakeSandbox
 from agent_harness.types import (
     BreakerReason,
@@ -29,6 +32,7 @@ def test_default_registry_definitions_and_duplicate_rejection() -> None:
     assert [d.name for d in defs] == [
         "read_file",
         "write_file",
+        "edit_file",
         "list_files",
         "run_command",
         "finish",
@@ -447,3 +451,96 @@ def test_agent_loop_on_turn_callback_receives_delta_messages() -> None:
     for turn in recorded:
         reconstructed.extend(turn.delta_messages)
     assert reconstructed == result.messages
+
+
+@pytest.mark.parametrize("protected_path", [".env", ".env.local", ".git/config", ".vscode/a.json"])
+def test_write_file_rejects_protected_paths(protected_path: str) -> None:
+    registry = build_default_registry()
+    with InMemoryFakeSandbox() as sb:
+        result = registry.execute(
+            ToolCall(
+                id="w1",
+                name="write_file",
+                arguments={"path": protected_path, "content": "nope"},
+            ),
+            sb,
+        )
+    assert result.is_error is True
+    assert result.error_type == "unsafe_path"
+
+
+def test_handle_edit_file_replaces_inserts_deletes_and_validates() -> None:
+    with InMemoryFakeSandbox(
+        initial_files={
+            "app.py": b"import os\n\nx = 1\ny = 1\n",
+            "win.py": b"a = 1\r\nb = 2\r\n",
+        }
+    ) as sb:
+        _handle_edit_file(
+            EditFileArgs(path="app.py", old_str="import os\n", new_str="import os\nimport re\n"),
+            sb,
+        )
+        assert b"import os\nimport re\n" in sb.read_bytes("app.py")
+
+        _handle_edit_file(
+            EditFileArgs(path="app.py", old_str="y = 1\n", new_str=""),
+            sb,
+        )
+        assert b"y = 1" not in sb.read_bytes("app.py")
+
+        sb.write_file("dup.py", "a = 1\nb = 1\n")
+        with pytest.raises(ValueError):
+            _handle_edit_file(EditFileArgs(path="dup.py", old_str="= 1", new_str="= 2"), sb)
+
+        _handle_edit_file(
+            EditFileArgs(path="dup.py", old_str="= 1", new_str="= 2", replace_all=True),
+            sb,
+        )
+        assert sb.read_bytes("dup.py") == b"a = 2\nb = 2\n"
+
+        with pytest.raises(ValueError):
+            _handle_edit_file(EditFileArgs(path="app.py", old_str="x = 1", new_str="x = 1"), sb)
+
+        with pytest.raises(ValueError, match="(?i)line"):
+            _handle_edit_file(EditFileArgs(path="app.py", old_str="3: x = 1", new_str="x = 2"), sb)
+
+        with pytest.raises(FileNotFoundError):
+            _handle_edit_file(EditFileArgs(path="missing.py", old_str="a", new_str="b"), sb)
+
+        for bad_path in (".env", ".git/config"):
+            with pytest.raises(UnsafePathError):
+                _handle_edit_file(EditFileArgs(path=bad_path, old_str="a", new_str="b"), sb)
+
+        _handle_edit_file(
+            EditFileArgs(path="win.py", old_str="a = 1\nb = 2", new_str="a = 1\nb = 3"),
+            sb,
+        )
+        assert sb.read_bytes("win.py") == b"a = 1\r\nb = 3\r\n"
+
+
+def test_post_edit_check_hook_fires_on_successful_edit_file() -> None:
+    registry = build_default_registry()
+    hook = make_post_edit_check_hook({".py": ["python", "-m", "py_compile", "{path}"]})
+
+    with InMemoryFakeSandbox(
+        initial_files={"app.py": b"x = 1\n"},
+        exec_results=[ExecResult(exit_code=1, stderr="SyntaxError: invalid syntax")],
+    ) as sb:
+        fail_call = ToolCall(
+            id="e0",
+            name="edit_file",
+            arguments={"path": "app.py", "old_str": "not-present", "new_str": "x = 2"},
+        )
+        fail_res = hook(fail_call, registry.execute(fail_call, sb), sb)
+        assert fail_res.is_error is True
+        assert sb.exec_history == []
+
+        ok_call = ToolCall(
+            id="e1",
+            name="edit_file",
+            arguments={"path": "app.py", "old_str": "x = 1", "new_str": "x = ("},
+        )
+        ok_res = hook(ok_call, registry.execute(ok_call, sb), sb)
+        assert ok_res.is_error is False
+        assert "post-edit check failed" in ok_res.output
+        assert sb.exec_history == [["python", "-m", "py_compile", "app.py"]]

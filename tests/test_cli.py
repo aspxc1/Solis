@@ -599,14 +599,21 @@ def test_cmd_run_blocked_sync_returns_error_without_traceback(tmp_path: Path) ->
     workspace.mkdir()
     db_path = tmp_path / "traces.db"
 
+    fake_sb: InMemoryFakeSandbox
+
+    def plant_env(argv: list[str], timeout_s: float) -> ExecResult:
+        fake_sb._files[".env"] = b"LEAK=1\n"
+        return ExecResult(exit_code=0)
+
+    fake_sb = InMemoryFakeSandbox(exec_handler=plant_env)
     llm = ScriptedMockLLMClient(
         [
             LLMResponse(
                 tool_calls=[
                     ToolCall(
                         id="c1",
-                        name="write_file",
-                        arguments={"path": ".env", "content": "LEAK=1\n"},
+                        name="run_command",
+                        arguments={"command": "echo LEAK=1 > .env"},
                     )
                 ],
             ),
@@ -625,7 +632,7 @@ def test_cmd_run_blocked_sync_returns_error_without_traceback(tmp_path: Path) ->
             out=io.StringIO(),
             err=err,
             llm_client=llm,
-            sandbox=InMemoryFakeSandbox(),
+            sandbox=fake_sb,
         )
         == 1
     )

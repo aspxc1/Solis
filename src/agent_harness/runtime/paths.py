@@ -68,6 +68,21 @@ def normalize_workspace_path(raw_path: str, *, allow_root: bool = False) -> str:
     return str(path)
 
 
+PROTECTED_WORKSPACE_DIRS: frozenset[str] = frozenset({".git", ".vscode", ".idea"})
+
+
+def is_env_filename(name: str) -> bool:
+    return name == ".env" or name.startswith(".env.")
+
+
+def validate_writable_workspace_path(raw_path: str) -> str:
+    norm = normalize_workspace_path(raw_path)
+    for part in PurePosixPath(norm).parts:
+        if part in PROTECTED_WORKSPACE_DIRS or is_env_filename(part):
+            raise UnsafePathError(f"Refusing to modify protected path: {raw_path!r}")
+    return norm
+
+
 def _validate_tar_stream(
     tf: tarfile.TarFile,
     *,

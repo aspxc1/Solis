@@ -214,6 +214,8 @@ class SandboxProtocol(Protocol):
 
     def export_files(self) -> dict[str, bytes]: ...
 
+    def read_bytes(self, path: str) -> bytes: ...
+
     def read_file(
         self,
         path: str,
@@ -286,6 +288,13 @@ class InMemoryFakeSandbox:
         self._require_started()
         return dict(self._files)
 
+    def read_bytes(self, path: str) -> bytes:
+        self._require_started()
+        norm = normalize_workspace_path(path)
+        if norm not in self._files:
+            raise FileNotFoundError(norm)
+        return self._files[norm]
+
     def read_file(
         self,
         path: str,
@@ -293,11 +302,7 @@ class InMemoryFakeSandbox:
         start_line: int | None = None,
         end_line: int | None = None,
     ) -> str:
-        self._require_started()
-        norm = normalize_workspace_path(path)
-        if norm not in self._files:
-            raise FileNotFoundError(norm)
-        text = self._files[norm].decode("utf-8")
+        text = self.read_bytes(path).decode("utf-8")
         return format_numbered_lines(text, start_line=start_line, end_line=end_line)
 
     def write_file(self, path: str, content: str) -> None:
@@ -510,17 +515,9 @@ class DockerSandbox:
                     files[rel_path] = extracted.read()
         return files
 
-    def read_file(
-        self,
-        path: str,
-        *,
-        start_line: int | None = None,
-        end_line: int | None = None,
-    ) -> str:
+    def read_bytes(self, path: str) -> bytes:
         self._require_started()
         norm = normalize_workspace_path(path)
-        format_numbered_lines("", start_line=start_line, end_line=end_line)
-
         res = self._exec_raw(
             ["python", "-c", _READ_FILE_SCRIPT, WORKSPACE_DIR, norm],
             timeout_s=self.config.default_timeout_s,
@@ -535,9 +532,17 @@ class DockerSandbox:
             raise IsADirectoryError(norm)
         if res.exit_code != 0:
             raise SandboxError(f"read_file({norm!r}) failed ({res.exit_code}): {res.stderr}")
+        return base64.b64decode(res.stdout.encode("ascii"))
 
-        raw_bytes = base64.b64decode(res.stdout.encode("ascii"))
-        text = raw_bytes.decode("utf-8")
+    def read_file(
+        self,
+        path: str,
+        *,
+        start_line: int | None = None,
+        end_line: int | None = None,
+    ) -> str:
+        format_numbered_lines("", start_line=start_line, end_line=end_line)
+        text = self.read_bytes(path).decode("utf-8")
         return format_numbered_lines(text, start_line=start_line, end_line=end_line)
 
     def write_file(self, path: str, content: str) -> None:

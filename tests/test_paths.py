@@ -11,6 +11,7 @@ from agent_harness.runtime.paths import (
     ValidatedTarEntry,
     normalize_workspace_path,
     validate_tar_archive,
+    validate_writable_workspace_path,
 )
 
 
@@ -253,3 +254,26 @@ def test_validate_rejects_gzip_decompression_bomb() -> None:
             bomb,
             limits=ArchiveLimits(max_file_bytes=200_000, max_total_bytes=200_000),
         )
+
+
+@pytest.mark.parametrize(
+    ("raw_path", "expected"),
+    [
+        ("app.py", "app.py"),
+        ("src/util.py", "src/util.py"),
+        (".git/config", None),
+        ("sub/.git/HEAD", None),
+        (".vscode/tasks.json", None),
+        (".idea/misc.xml", None),
+        (".env", None),
+        (".env.local", None),
+        ("nested/.env.prod", None),
+        ("../escape.py", None),
+    ],
+)
+def test_validate_writable_workspace_path(raw_path: str, expected: str | None) -> None:
+    if expected is None:
+        with pytest.raises(UnsafePathError):
+            validate_writable_workspace_path(raw_path)
+    else:
+        assert validate_writable_workspace_path(raw_path) == expected

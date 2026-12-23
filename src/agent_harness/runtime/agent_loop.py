@@ -9,7 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from agent_harness.llm import ContextOverflowError, LLMClient
 from agent_harness.runtime.breakers import CircuitBreaker
-from agent_harness.runtime.paths import UnsafePathError
+from agent_harness.runtime.paths import UnsafePathError, validate_writable_workspace_path
 from agent_harness.runtime.sandbox import SandboxProtocol
 from agent_harness.types import (
     BreakerReason,
@@ -36,6 +36,15 @@ class WriteFileArgs(BaseModel):
 
     path: str = Field(min_length=1)
     content: str
+
+
+class EditFileArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    path: str = Field(min_length=1)
+    old_str: str = Field(min_length=1)
+    new_str: str
+    replace_all: bool = False
 
 
 class ListFilesArgs(BaseModel):
@@ -121,7 +130,7 @@ def make_post_edit_check_hook(
         normalized[suffix] = tuple(cmd)
 
     def _hook(call: ToolCall, result: ToolResult, sandbox: SandboxProtocol) -> ToolResult:
-        if call.name != "write_file" or result.is_error:
+        if call.name not in {"write_file", "edit_file"} or result.is_error:
             return result
         raw_path = call.arguments.get("path")
         if not isinstance(raw_path, str) or not raw_path:
@@ -250,9 +259,35 @@ def _handle_read_file(args: ReadFileArgs, sandbox: SandboxProtocol) -> str:
 
 
 def _handle_write_file(args: WriteFileArgs, sandbox: SandboxProtocol) -> str:
+    validate_writable_workspace_path(args.path)
     sandbox.write_file(args.path, args.content)
     byte_count = len(args.content.encode("utf-8"))
     return f"Wrote {byte_count} bytes to {args.path}"
+
+
+def _handle_edit_file(args: EditFileArgs, sandbox: SandboxProtocol) -> str:
+    validate_writable_workspace_path(args.path)
+    if args.old_str == args.new_str:
+        raise ValueError("Edit file must produce changes in the file.")
+    content = sandbox.read_bytes(args.path).decode("utf-8")
+    target_old = args.old_str
+    target_new = args.new_str
+    count = content.count(target_old)
+
+    if count == 0 and "\r\n" in content and "\r\n" not in target_old:
+        target_old = target_old.replace("\n","\r\n")
+        target_new = target_new.replace("\n","\r\n")
+        count = content.count(target_old)
+    if count == 0:
+        raise ValueError(
+            "Target string found no match; omit line-number prefixes from read_file "
+            "and match exact indentation."
+        )
+    if count > 1 and not args.replace_all:
+        raise ValueError("Target string found more than one match and replace all is not on.")
+    content = content.replace(target_old, target_new)
+    sandbox.write_file(path=args.path, content=content)
+    return f"Replaced {count} occurrences to {args.path}"
 
 
 def _handle_list_files(args: ListFilesArgs, sandbox: SandboxProtocol) -> str:
@@ -297,6 +332,16 @@ def build_default_registry() -> ToolRegistry:
         description="Write UTF-8 text content to a file in the workspace.",
         args_model=WriteFileArgs,
         handler=_handle_write_file,
+    )
+    registry.register(
+        name="edit_file",
+        description=(
+            "Replace an exact text snippet in an existing file. Omit line-number prefixes "
+            "from read_file; include surrounding context lines so old_str matches uniquely "
+            "(or set replace_all=true). Use write_file to create new files."
+        ),
+        args_model=EditFileArgs,
+        handler=_handle_edit_file,
     )
     registry.register(
         name="list_files",
