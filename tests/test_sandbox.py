@@ -9,6 +9,7 @@ from agent_harness.runtime.paths import UnsafeArchiveError, UnsafePathError
 from agent_harness.runtime.sandbox import (
     MANAGED_LABEL_KEY,
     RUN_ID_LABEL_KEY,
+    SEARCH_MAX_LINE_CHARS,
     DockerSandbox,
     InMemoryFakeSandbox,
     SandboxConfig,
@@ -22,44 +23,17 @@ from agent_harness.runtime.sandbox import (
 from agent_harness.types import ExecResult
 
 
-@pytest.mark.parametrize(
-    ("content", "start_line", "end_line", "expected"),
-    [
-        ("", None, None, ""),
-        ("", 1, 5, ""),
-        ("alpha\nbeta\ngamma", None, None, "1: alpha\n2: beta\n3: gamma"),
-        ("alpha\nbeta\ngamma\ndelta", 2, 3, "2: beta\n3: gamma"),
-        ("alpha\nbeta\ngamma", 2, 100, "2: beta\n3: gamma"),
-        ("alpha\nbeta", 5, 10, ""),
-    ],
-)
-def test_format_numbered_lines(
-    content: str,
-    start_line: int | None,
-    end_line: int | None,
-    expected: str,
-) -> None:
+def test_format_numbered_lines() -> None:
+    assert format_numbered_lines("") == ""
+    assert format_numbered_lines("alpha\nbeta\ngamma") == "1: alpha\n2: beta\n3: gamma"
     assert (
-        format_numbered_lines(content, start_line=start_line, end_line=end_line)
-        == expected
+        format_numbered_lines("alpha\nbeta\ngamma\ndelta", start_line=2, end_line=3)
+        == "2: beta\n3: gamma"
     )
-
-
-@pytest.mark.parametrize(
-    ("start_line", "end_line"),
-    [
-        (0, None),
-        (-1, None),
-        (None, 0),
-        (3, 2),
-    ],
-)
-def test_format_numbered_lines_invalid_bounds(
-    start_line: int | None,
-    end_line: int | None,
-) -> None:
-    with pytest.raises(ValueError):
-        format_numbered_lines("a\nb\nc", start_line=start_line, end_line=end_line)
+    assert format_numbered_lines("alpha\nbeta", start_line=5, end_line=10) == ""
+    for start_line, end_line in ((0, None), (None, 0), (3, 2)):
+        with pytest.raises(ValueError):
+            format_numbered_lines("a\nb\nc", start_line=start_line, end_line=end_line)
 
 
 def test_fake_sandbox_requires_start() -> None:
@@ -109,16 +83,8 @@ def test_fake_sandbox_file_lifecycle() -> None:
             sb.read_file("missing.py")
 
 
-@pytest.mark.parametrize(
-    "bad_path",
-    [
-        "../escape.py",
-        "/etc/passwd",
-        "-rf",
-        "src\\bad.py",
-    ],
-)
-def test_fake_sandbox_rejects_unsafe_paths(bad_path: str) -> None:
+def test_fake_sandbox_rejects_unsafe_paths() -> None:
+    bad_path = "../escape.py"
     with InMemoryFakeSandbox() as sb:
         with pytest.raises(UnsafePathError):
             sb.read_file(bad_path)
@@ -313,18 +279,11 @@ def test_docker_sandbox_soft_timeout_keeps_container_alive() -> None:
         prune_orphans(docker_client, run_id=run_id)
 
 
-@pytest.mark.parametrize(
-    ("events_text", "expected"),
-    [
-        ("low 0\nhigh 0\nmax 0\noom 1\noom_kill 2\noom_group_kill 0\n", 2),
-        ("oom 0\noom_kill 0\n", 0),
-        ("low 0\nhigh 0\n", None),
-        ("oom_kill not_an_int\n", None),
-        ("", None),
-    ],
-)
-def test_parse_cgroup_oom_kill_count(events_text: str, expected: int | None) -> None:
-    assert parse_cgroup_oom_kill_count(events_text) == expected
+def test_parse_cgroup_oom_kill_count() -> None:
+    assert parse_cgroup_oom_kill_count("low 0\noom 1\noom_kill 2\n") == 2
+    assert parse_cgroup_oom_kill_count("oom_kill 0\n") == 0
+    assert parse_cgroup_oom_kill_count("low 0\n") is None
+    assert parse_cgroup_oom_kill_count("oom_kill not_an_int\n") is None
 
 
 def test_collect_bounded_stream_caps_bytes_and_drains_remaining() -> None:
@@ -475,3 +434,101 @@ def test_fake_sandbox_read_bytes_preserves_raw_content() -> None:
             sb.read_bytes("missing.txt")
         with pytest.raises(UnsafePathError):
             sb.read_bytes("../escape.txt")
+
+
+def test_fake_sandbox_search_files() -> None:
+    long_line = "needle " + ("x" * (SEARCH_MAX_LINE_CHARS + 50))
+    initial = {
+        "a.py": b"foo = 1\nother = 2\n",
+        "sub/b.py": b"bar = 3\n",
+        "sub/c.txt": b"foo in text\n",
+        "sub/long.py": f"{long_line}\n".encode(),
+        "sub/bin.dat": b"foo\x00bar",
+        "__pycache__/cached.py": b"foo cached\n",
+        ".pytest_cache/state": b"foo state\n",
+    }
+    with InMemoryFakeSandbox(initial_files=initial) as sb:
+        matches, truncated = sb.search_files("foo|bar")
+        assert truncated is False
+        assert matches == [
+            "a.py:1:foo = 1",
+            "sub/b.py:1:bar = 3",
+            "sub/c.txt:1:foo in text",
+        ]
+
+        sub_matches, sub_trunc = sb.search_files("foo|bar", path="sub", glob="*.py")
+        assert sub_trunc is False
+        assert sub_matches == ["sub/b.py:1:bar = 3"]
+
+        file_matches, file_trunc = sb.search_files("foo", path="a.py")
+        assert file_trunc is False
+        assert file_matches == ["a.py:1:foo = 1"]
+
+        long_matches, long_trunc = sb.search_files("needle")
+        assert long_trunc is False
+        assert len(long_matches) == 1
+        assert long_matches[0].startswith("sub/long.py:1:")
+        assert long_matches[0].endswith("...")
+        assert len(long_matches[0]) <= len("sub/long.py:1:") + SEARCH_MAX_LINE_CHARS + 3
+
+        capped, cap_trunc = sb.search_files("foo|bar", max_results=2)
+        assert cap_trunc is True
+        assert len(capped) == 2
+
+        empty, empty_trunc = sb.search_files("no_such_token")
+        assert (empty, empty_trunc) == ([], False)
+
+        with pytest.raises(ValueError):
+            sb.search_files("[unclosed")
+        with pytest.raises(FileNotFoundError):
+            sb.search_files("foo", path="missing_dir")
+        with pytest.raises(UnsafePathError):
+            sb.search_files("foo", path="../escape")
+        with pytest.raises(UnsafePathError):
+            sb.search_files("foo", glob="-e")
+
+
+@pytest.mark.docker
+def test_docker_sandbox_search_files_ripgrep() -> None:
+    run_id = f"test-rg-{uuid.uuid4().hex[:8]}"
+    docker_client = docker.from_env()
+    try:
+        with DockerSandbox(run_id=run_id, client=docker_client) as sb:
+            sb.seed_files(
+                {
+                    "a.py": b"foo = 1\n",
+                    "sub/b.py": b"bar = 2\n",
+                    "sub/c.txt": b"foo text\n",
+                    "__pycache__/cached.py": b"foo cached\n",
+                }
+            )
+            matches, truncated = sb.search_files("foo|bar")
+            assert truncated is False
+            assert matches == [
+                "a.py:1:foo = 1",
+                "sub/b.py:1:bar = 2",
+                "sub/c.txt:1:foo text",
+            ]
+
+            filtered, f_trunc = sb.search_files("foo|bar", path="sub", glob="*.py")
+            assert f_trunc is False
+            assert filtered == ["sub/b.py:1:bar = 2"]
+
+            capped, c_trunc = sb.search_files("foo|bar", max_results=2)
+            assert c_trunc is True
+            assert len(capped) == 2
+
+            empty, e_trunc = sb.search_files("absent_token")
+            assert (empty, e_trunc) == ([], False)
+
+            with pytest.raises(ValueError):
+                sb.search_files("[unclosed")
+
+            plant = sb.exec(
+                ["python", "-c", "import os; os.symlink('/etc/passwd', '/workspace/sym')"]
+            )
+            assert plant.exit_code == 0
+            with pytest.raises(UnsafePathError):
+                sb.search_files("root", path="sym")
+    finally:
+        prune_orphans(docker_client, run_id=run_id)

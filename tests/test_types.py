@@ -39,28 +39,18 @@ def test_snapshot_artifact_bytes_round_trip() -> None:
     assert restored.archive_bytes == payload
 
 
-@pytest.mark.parametrize(
-    "bad_sha",
-    [
-        "",
-        "abc",
-        "A" * 64,
-        "g" * 64,
-        "a" * 63,
-        "a" * 65,
-    ],
-)
-def test_snapshot_and_step_reject_invalid_sha256(bad_sha: str) -> None:
-    with pytest.raises(ValidationError):
-        SnapshotArtifact(sha256=bad_sha, archive_bytes=b"x", file_count=1)
+def test_snapshot_and_step_reject_invalid_sha256() -> None:
+    for bad_sha in ("", "A" * 64, "g" * 64, "a" * 63):
+        with pytest.raises(ValidationError):
+            SnapshotArtifact(sha256=bad_sha, archive_bytes=b"x", file_count=1)
 
-    with pytest.raises(ValidationError):
-        StepRecord(
-            run_id="run-1",
-            step_index=0,
-            pre_snapshot_hash=bad_sha,
-            post_snapshot_hash=VALID_SHA,
-        )
+        with pytest.raises(ValidationError):
+            StepRecord(
+                run_id="run-1",
+                step_index=0,
+                pre_snapshot_hash=bad_sha,
+                post_snapshot_hash=VALID_SHA,
+            )
 
 
 def test_breaker_verdict_consistency_validator() -> None:

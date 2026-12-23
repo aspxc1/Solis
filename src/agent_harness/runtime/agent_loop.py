@@ -53,6 +53,14 @@ class ListFilesArgs(BaseModel):
     path: str = Field(default=".", min_length=1)
 
 
+class SearchFilesArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    pattern: str = Field(min_length=1)
+    path: str = Field(default=".", min_length=1)
+    glob: str | None = Field(default=None, min_length=1)
+
+
 class RunCommandArgs(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -297,6 +305,16 @@ def _handle_list_files(args: ListFilesArgs, sandbox: SandboxProtocol) -> str:
     return "\n".join(files)
 
 
+def _handle_search_files(args: SearchFilesArgs, sandbox: SandboxProtocol) -> str:
+    search_matches, truncated = sandbox.search_files(args.pattern, path=args.path, glob=args.glob)
+    if not search_matches:
+        return "(no matches)"
+
+    if truncated:
+        search_matches.append("[results truncated — narrow with path or glob]")
+    return "\n".join(search_matches)
+
+
 def _handle_run_command(args: RunCommandArgs, sandbox: SandboxProtocol) -> str:
     exec_res = sandbox.exec(["/bin/sh", "-c", args.command], timeout_s=args.timeout_s)
     parts: list[str] = [f"exit_code: {exec_res.exit_code}"]
@@ -348,6 +366,15 @@ def build_default_registry() -> ToolRegistry:
         description="List files inside a workspace directory.",
         args_model=ListFilesArgs,
         handler=_handle_list_files,
+    )
+    registry.register(
+        name="search_files",
+        description=(
+            "Search workspace files with a regex pattern (ripgrep). "
+            "Returns matching path:line:text entries; optionally narrow with path or glob."
+        ),
+        args_model=SearchFilesArgs,
+        handler=_handle_search_files,
     )
     registry.register(
         name="run_command",

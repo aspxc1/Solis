@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import base64
+import fnmatch
 import io
 import json
+import re
 import tarfile
 import threading
 import time
@@ -30,11 +32,30 @@ MANAGED_LABEL_KEY = "agent_harness.managed"
 RUN_ID_LABEL_KEY = "agent_harness.run_id"
 SANDBOX_UID = 1000
 SANDBOX_GID = 1000
+SEARCH_MAX_LINE_CHARS = 200
+SEARCH_SKIP_DIRS: frozenset[str] = frozenset(
+    {".git", ".venv", "__pycache__", "node_modules", ".pytest_cache", ".mypy_cache", ".ruff_cache"}
+)
 
 _EXIT_SYMLINK = 10
 _EXIT_NOT_FOUND = 11
 _EXIT_WRONG_TYPE = 12
 _HARD_TIMEOUT_GRACE_S = 5.0
+
+_CHECK_PATH_SCRIPT = """
+import os, sys
+root, rel = sys.argv[1], sys.argv[2]
+if os.path.islink(root):
+    sys.exit(10)
+cur = root
+if rel != ".":
+    for part in rel.split("/"):
+        cur = os.path.join(cur, part)
+        if os.path.islink(cur):
+            sys.exit(10)
+if not os.path.exists(cur):
+    sys.exit(11)
+"""
 
 _READ_FILE_SCRIPT = """
 import base64, os, sys
@@ -170,6 +191,25 @@ def _collect_bounded_stream(
     return bytes(stdout_buf), bytes(stderr_buf), stdout_truncated, stderr_truncated
 
 
+def _validate_search_glob(glob: str) -> str:
+    cleaned = glob.strip()
+    if not cleaned:
+        raise UnsafePathError("Search glob must not be empty")
+    if any(ch in cleaned for ch in ("\x00", "\n", "\r", "\\")) or cleaned.startswith("-"):
+        raise UnsafePathError(f"Unsafe search glob: {glob!r}")
+    return cleaned
+
+
+def _matches_search_glob(file_path: str, clean_glob: str) -> bool:
+    negated = clean_glob.startswith("!")
+    pattern = clean_glob[1:] if negated else clean_glob
+    if "/" in pattern:
+        matched = fnmatch.fnmatch(file_path, pattern)
+    else:
+        matched = fnmatch.fnmatch(PurePosixPath(file_path).name, pattern)
+    return not matched if negated else matched
+
+
 def format_numbered_lines(
     content: str,
     *,
@@ -227,6 +267,15 @@ class SandboxProtocol(Protocol):
     def write_file(self, path: str, content: str) -> None: ...
 
     def list_files(self, path: str = ".") -> list[str]: ...
+
+    def search_files(
+        self,
+        pattern: str,
+        *,
+        path: str = ".",
+        glob: str | None = None,
+        max_results: int = 50,
+    ) -> tuple[list[str], bool]: ...
 
     def exec(self, argv: list[str], *, timeout_s: float = 30.0) -> ExecResult: ...
 
@@ -321,6 +370,60 @@ class InMemoryFakeSandbox:
             if file_path.startswith(prefix):
                 matched.append(file_path)
         return sorted(matched)
+
+    def search_files(
+        self,
+        pattern: str,
+        *,
+        path: str = ".",
+        glob: str | None = None,
+        max_results: int = 50,
+    ) -> tuple[list[str], bool]:
+        self._require_started()
+        if not pattern:
+            raise ValueError("Search pattern must not be empty")
+        if max_results < 1:
+            raise ValueError(f"max_results must be >= 1, got {max_results}")
+        norm = normalize_workspace_path(path, allow_root=True)
+        clean_glob = _validate_search_glob(glob) if glob is not None else None
+        try:
+            regex = re.compile(pattern)
+        except re.error as exc:
+            raise ValueError(f"Invalid search pattern: {exc}") from exc
+
+        if norm == ".":
+            candidate_paths = sorted(self._files.keys())
+        elif norm in self._files:
+            candidate_paths = [norm]
+        else:
+            prefix = f"{norm}/"
+            candidate_paths = sorted(p for p in self._files if p.startswith(prefix))
+            if not candidate_paths:
+                raise FileNotFoundError(norm)
+
+        matches: list[str] = []
+        for file_path in candidate_paths:
+            if any(part in SEARCH_SKIP_DIRS for part in PurePosixPath(file_path).parts[:-1]):
+                continue
+            if clean_glob is not None and not _matches_search_glob(file_path, clean_glob):
+                continue
+            raw = self._files[file_path]
+            if b"\x00" in raw:
+                continue
+            try:
+                text = raw.decode("utf-8")
+            except UnicodeDecodeError:
+                continue
+            for line_no, line in enumerate(text.splitlines(), start=1):
+                if regex.search(line) is None:
+                    continue
+                if len(matches) >= max_results:
+                    return matches, True
+                if len(line) > SEARCH_MAX_LINE_CHARS:
+                    line = f"{line[:SEARCH_MAX_LINE_CHARS]}..."
+                matches.append(f"{file_path}:{line_no}:{line}")
+
+        return matches, False
 
     def exec(self, argv: list[str], *, timeout_s: float = 30.0) -> ExecResult:
         self._require_started()
@@ -586,6 +689,81 @@ class DockerSandbox:
         if not isinstance(parsed, list):
             raise SandboxError("list_files helper returned non-list payload")
         return [str(item) for item in parsed]
+
+    def search_files(
+        self,
+        pattern: str,
+        *,
+        path: str = ".",
+        glob: str | None = None,
+        max_results: int = 50,
+    ) -> tuple[list[str], bool]:
+        self._require_started()
+        if not pattern:
+            raise ValueError("Search pattern must not be empty")
+        if max_results < 1:
+            raise ValueError(f"max_results must be >= 1, got {max_results}")
+        norm = normalize_workspace_path(path, allow_root=True)
+        clean_glob = _validate_search_glob(glob) if glob is not None else None
+
+        check_res = self._exec_raw(
+            ["python", "-c", _CHECK_PATH_SCRIPT, WORKSPACE_DIR, norm],
+            timeout_s=self.config.default_timeout_s,
+            max_output_bytes=None,
+            check_oom=False,
+        )
+        if check_res.exit_code == _EXIT_SYMLINK:
+            raise UnsafePathError(f"Symlink rejected while searching {norm!r}")
+        if check_res.exit_code == _EXIT_NOT_FOUND:
+            raise FileNotFoundError(norm)
+        if check_res.exit_code != 0:
+            raise SandboxError(
+                f"search_files path check for {norm!r} failed ({check_res.exit_code}): "
+                f"{check_res.stderr}"
+            )
+
+        argv = [
+            "rg",
+            "--no-heading",
+            "--line-number",
+            "--with-filename",
+            "--color",
+            "never",
+            "--no-follow",
+            "--sort",
+            "path",
+            "--max-columns",
+            str(SEARCH_MAX_LINE_CHARS),
+            "--max-columns-preview",
+        ]
+        for skip_dir in sorted(SEARCH_SKIP_DIRS):
+            argv.extend(["--glob", f"!{skip_dir}/**"])
+        if clean_glob is not None:
+            argv.extend(["--glob", clean_glob])
+        argv.extend(["--", pattern, norm])
+
+        res = self._exec_raw(
+            argv,
+            timeout_s=self.config.default_timeout_s,
+            max_output_bytes=self.config.max_output_bytes,
+            check_oom=False,
+        )
+        if res.exit_code == 1:
+            return [], False
+        if res.exit_code == 2:
+            detail = res.stderr.strip() or "invalid search pattern"
+            raise ValueError(f"search_files failed: {detail}")
+        if res.exit_code != 0:
+            raise SandboxError(
+                f"search_files({pattern!r}) failed ({res.exit_code}): {res.stderr}"
+            )
+
+        raw_lines = res.stdout.splitlines()
+        if res.stdout_truncated and raw_lines:
+            raw_lines = raw_lines[:-1]
+        cleaned = [line.removeprefix("./") for line in raw_lines if line]
+        truncated = res.stdout_truncated or len(cleaned) > max_results
+        return cleaned[:max_results], truncated
 
     def _read_oom_kill_count(self) -> int | None:
         if not self._started or self._client is None or self._container is None:

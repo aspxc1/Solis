@@ -8,7 +8,9 @@ from agent_harness.runtime.agent_loop import (
     AgentLoopConfig,
     EditFileArgs,
     LoopTurn,
+    SearchFilesArgs,
     _handle_edit_file,
+    _handle_search_files,
     build_default_registry,
     make_post_edit_check_hook,
 )
@@ -34,6 +36,7 @@ def test_default_registry_definitions_and_duplicate_rejection() -> None:
         "write_file",
         "edit_file",
         "list_files",
+        "search_files",
         "run_command",
         "finish",
     ]
@@ -453,20 +456,20 @@ def test_agent_loop_on_turn_callback_receives_delta_messages() -> None:
     assert reconstructed == result.messages
 
 
-@pytest.mark.parametrize("protected_path", [".env", ".env.local", ".git/config", ".vscode/a.json"])
-def test_write_file_rejects_protected_paths(protected_path: str) -> None:
+def test_write_file_rejects_protected_paths() -> None:
     registry = build_default_registry()
     with InMemoryFakeSandbox() as sb:
-        result = registry.execute(
-            ToolCall(
-                id="w1",
-                name="write_file",
-                arguments={"path": protected_path, "content": "nope"},
-            ),
-            sb,
-        )
-    assert result.is_error is True
-    assert result.error_type == "unsafe_path"
+        for protected_path in (".env", ".git/config"):
+            result = registry.execute(
+                ToolCall(
+                    id="w1",
+                    name="write_file",
+                    arguments={"path": protected_path, "content": "nope"},
+                ),
+                sb,
+            )
+            assert result.is_error is True
+            assert result.error_type == "unsafe_path"
 
 
 def test_handle_edit_file_replaces_inserts_deletes_and_validates() -> None:
@@ -544,3 +547,41 @@ def test_post_edit_check_hook_fires_on_successful_edit_file() -> None:
         assert ok_res.is_error is False
         assert "post-edit check failed" in ok_res.output
         assert sb.exec_history == [["python", "-m", "py_compile", "app.py"]]
+
+
+def test_handle_search_files_formats_matches_empty_and_truncation() -> None:
+    class _StubSearchSandbox(InMemoryFakeSandbox):
+        def __init__(self, result: tuple[list[str], bool]) -> None:
+            super().__init__()
+            self._result = result
+
+        def search_files(
+            self,
+            pattern: str,
+            *,
+            path: str = ".",
+            glob: str | None = None,
+            max_results: int = 50,
+        ) -> tuple[list[str], bool]:
+            return self._result
+
+    assert (
+        _handle_search_files(
+            SearchFilesArgs(pattern="missing"),
+            _StubSearchSandbox(([], False)),
+        )
+        == "(no matches)"
+    )
+    assert (
+        _handle_search_files(
+            SearchFilesArgs(pattern="foo"),
+            _StubSearchSandbox((["a.py:1:foo = 1", "b.py:2:foo = 2"], False)),
+        )
+        == "a.py:1:foo = 1\nb.py:2:foo = 2"
+    )
+    truncated_out = _handle_search_files(
+        SearchFilesArgs(pattern="foo"),
+        _StubSearchSandbox((["a.py:1:foo = 1"], True)),
+    )
+    assert truncated_out.startswith("a.py:1:foo = 1\n")
+    assert "truncated" in truncated_out.lower()

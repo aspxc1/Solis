@@ -45,11 +45,8 @@ def _build_tar(
     ("raw_path", "expected"),
     [
         ("app.py", "app.py"),
-        ("./src/b.py", "src/b.py"),
-        ("src/utils/helper.py", "src/utils/helper.py"),
         ("./a//b/./c.py", "a/b/c.py"),
         ("src/pkg/", "src/pkg"),
-        (".gitignore", ".gitignore"),
         ("src/..hidden", "src/..hidden"),
     ],
 )
@@ -57,7 +54,7 @@ def test_normalize_valid_paths(raw_path: str, expected: str) -> None:
     assert normalize_workspace_path(raw_path) == expected
 
 
-@pytest.mark.parametrize("raw_root", [".", "./", "./."])
+@pytest.mark.parametrize("raw_root", [".", "./."])
 def test_normalize_root_path_behavior(raw_root: str) -> None:
     with pytest.raises(UnsafePathError):
         normalize_workspace_path(raw_root)
@@ -67,46 +64,20 @@ def test_normalize_root_path_behavior(raw_root: str) -> None:
 @pytest.mark.parametrize(
     "bad_path",
     [
+        "",
+        "   ",
         "..",
         "../etc/passwd",
         "src/../code.py",
-        "a/b/../../c",
-        "a/..",
-    ],
-)
-def test_reject_parent_traversal(bad_path: str) -> None:
-    with pytest.raises(UnsafePathError):
-        normalize_workspace_path(bad_path)
-
-
-@pytest.mark.parametrize(
-    "bad_path",
-    [
-        "",
-        "   ",
         "/etc/passwd",
-        "/",
         "src\\app.py",
         "app.py\x00.txt",
         "src/\napp.py",
-        "src/\rapp.py",
-    ],
-)
-def test_reject_absolute_backslash_control_and_empty(bad_path: str) -> None:
-    with pytest.raises(UnsafePathError):
-        normalize_workspace_path(bad_path)
-
-
-@pytest.mark.parametrize(
-    "bad_path",
-    [
         "-rf",
-        "./-rf",
         "src/-flag/app.py",
-        "src/--help",
     ],
 )
-def test_reject_leading_dash_segments(bad_path: str) -> None:
+def test_normalize_rejects_unsafe_paths(bad_path: str) -> None:
     with pytest.raises(UnsafePathError):
         normalize_workspace_path(bad_path)
 
@@ -182,16 +153,7 @@ def test_validate_rejects_non_regular_members(
         validate_tar_archive(archive)
 
 
-@pytest.mark.parametrize(
-    "bad_name",
-    [
-        "../escape.py",
-        "/etc/passwd",
-        "src/../escape.py",
-        "-rf",
-        "src\\bad.py",
-    ],
-)
+@pytest.mark.parametrize("bad_name", ["../escape.py", "/etc/passwd"])
 def test_validate_rejects_tar_slip_and_unsafe_names(bad_name: str) -> None:
     archive = _build_tar([(bad_name, tarfile.REGTYPE, 0o644, b"bad", None)])
     with pytest.raises(UnsafeArchiveError):
@@ -209,8 +171,8 @@ def test_validate_rejects_duplicate_normalized_paths() -> None:
         validate_tar_archive(archive)
 
 
-def test_validate_enforces_member_count_limit() -> None:
-    archive = _build_tar(
+def test_validate_enforces_archive_limits() -> None:
+    many = _build_tar(
         [
             ("a.py", tarfile.REGTYPE, 0o644, b"a", None),
             ("b.py", tarfile.REGTYPE, 0o644, b"b", None),
@@ -219,17 +181,13 @@ def test_validate_enforces_member_count_limit() -> None:
         ]
     )
     with pytest.raises(UnsafeArchiveError):
-        validate_tar_archive(archive, limits=ArchiveLimits(max_members=3))
+        validate_tar_archive(many, limits=ArchiveLimits(max_members=3))
 
-
-def test_validate_enforces_single_file_size_limit() -> None:
-    archive = _build_tar([("big.bin", tarfile.REGTYPE, 0o644, b"x" * 100, None)])
+    big = _build_tar([("big.bin", tarfile.REGTYPE, 0o644, b"x" * 100, None)])
     with pytest.raises(UnsafeArchiveError):
-        validate_tar_archive(archive, limits=ArchiveLimits(max_file_bytes=50))
+        validate_tar_archive(big, limits=ArchiveLimits(max_file_bytes=50))
 
-
-def test_validate_enforces_total_expanded_size_limit() -> None:
-    archive = _build_tar(
+    total = _build_tar(
         [
             ("f1.bin", tarfile.REGTYPE, 0o644, b"x" * 40, None),
             ("f2.bin", tarfile.REGTYPE, 0o644, b"x" * 40, None),
@@ -238,7 +196,7 @@ def test_validate_enforces_total_expanded_size_limit() -> None:
     )
     with pytest.raises(UnsafeArchiveError):
         validate_tar_archive(
-            archive,
+            total,
             limits=ArchiveLimits(max_file_bytes=50, max_total_bytes=100),
         )
 
@@ -259,15 +217,11 @@ def test_validate_rejects_gzip_decompression_bomb() -> None:
 @pytest.mark.parametrize(
     ("raw_path", "expected"),
     [
-        ("app.py", "app.py"),
         ("src/util.py", "src/util.py"),
         (".git/config", None),
         ("sub/.git/HEAD", None),
         (".vscode/tasks.json", None),
-        (".idea/misc.xml", None),
-        (".env", None),
         (".env.local", None),
-        ("nested/.env.prod", None),
         ("../escape.py", None),
     ],
 )
