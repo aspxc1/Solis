@@ -15,6 +15,7 @@ from agent_harness.runtime.compaction import (
     summarize_older_turns,
 )
 from agent_harness.runtime.paths import UnsafePathError, validate_writable_workspace_path
+from agent_harness.runtime.policy import ApprovalFn, ToolPolicy
 from agent_harness.runtime.sandbox import SandboxProtocol
 from agent_harness.types import (
     BreakerReason,
@@ -414,6 +415,8 @@ class AgentLoop:
         breaker: CircuitBreaker | None = None,
         on_turn: OnTurnCallback | None = None,
         on_compaction: OnCompactionCallback | None = None,
+        policy: ToolPolicy | None = None,
+        approve_tool: ApprovalFn | None = None,
     ) -> None:
         self._llm = llm
         self._sandbox = sandbox
@@ -423,6 +426,8 @@ class AgentLoop:
         self._breaker = breaker
         self._on_turn = on_turn
         self._on_compaction = on_compaction
+        self._policy = policy
+        self._approve_tool = approve_tool
 
     def run(self, *, system_prompt: str, user_prompt: str) -> AgentRunResult:
         registry = self._registry if self._registry is not None else build_default_registry()
@@ -660,11 +665,27 @@ class AgentLoop:
                     )
                 )
                 first_call = response.tool_calls[0]
-                first_result = registry.execute(first_call, self._sandbox)
-                if self._post_tool_hook is not None:
-                    first_result = self._post_tool_hook(
-                        first_call, first_result, self._sandbox
+                allowed = True
+                denial_reason = ""
+                if self._policy is not None:
+                    allowed, denial_reason = self._policy.authorize(
+                        first_call,
+                        self._approve_tool,
                     )
+                if not allowed:
+                    first_result = ToolResult(
+                        tool_call_id=first_call.id,
+                        tool_name=first_call.name,
+                        output=denial_reason,
+                        is_error=True,
+                        error_type="policy_denied",
+                    )
+                else:
+                    first_result = registry.execute(first_call, self._sandbox)
+                    if self._post_tool_hook is not None:
+                        first_result = self._post_tool_hook(
+                            first_call, first_result, self._sandbox
+                        )
                 if len(first_result.output) > self._config.max_tool_output_chars:
                     limit = self._config.max_tool_output_chars
                     omitted = len(first_result.output) - limit
