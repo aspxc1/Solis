@@ -1,9 +1,8 @@
 from __future__ import annotations
 
-import builtins
 import io
 import os
-import sys
+import subprocess
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -18,7 +17,6 @@ from agent_harness.cli import (
     _cmd_run,
     build_parser,
     collect_workspace_files,
-    default_confirm_sync,
     load_dotenv,
     main,
     sync_workspace_files,
@@ -65,6 +63,7 @@ def test_build_parser_subcommands_and_defaults() -> None:
     assert run_defaults.max_tool_errors == 4
     assert run_defaults.no_check is False
     assert run_defaults.patch_only is False
+    assert run_defaults.verbose is False
 
     run_explicit = parser.parse_args(
         [
@@ -90,6 +89,7 @@ def test_build_parser_subcommands_and_defaults() -> None:
             "2",
             "--no-check",
             "--patch-only",
+            "-v",
         ]
     )
     assert run_explicit.workspace == Path("repo")
@@ -103,6 +103,7 @@ def test_build_parser_subcommands_and_defaults() -> None:
     assert run_explicit.max_tool_errors == 2
     assert run_explicit.no_check is True
     assert run_explicit.patch_only is True
+    assert run_explicit.verbose is True
 
     list_args = parser.parse_args(["list", "--db", "t.db", "--limit", "5"])
     assert list_args.command == "list"
@@ -138,34 +139,6 @@ def test_build_parser_rejects_missing_required_args(argv: list[str]) -> None:
     parser = build_parser()
     with pytest.raises(SystemExit):
         parser.parse_args(argv)
-
-
-@pytest.mark.parametrize(
-    ("is_tty", "user_input", "expected"),
-    [
-        (False, "y", False),
-        (True, "y", True),
-        (True, "YES", True),
-        (True, "n", False),
-        (True, "", False),
-        (True, EOFError(), False),
-    ],
-)
-def test_default_confirm_sync(
-    monkeypatch: pytest.MonkeyPatch,
-    is_tty: bool,
-    user_input: str | Exception,
-    expected: bool,
-) -> None:
-    monkeypatch.setattr(sys.stdin, "isatty", lambda: is_tty)
-
-    def fake_input(prompt: str) -> str:
-        if isinstance(user_input, Exception):
-            raise user_input
-        return user_input
-
-    monkeypatch.setattr(builtins, "input", fake_input)
-    assert default_confirm_sync("Sync? [y/N]: ") is expected
 
 
 def test_cli_list_and_show(tmp_path: Path) -> None:
@@ -333,6 +306,37 @@ def test_collect_workspace_files_filters_forbidden_and_symlinks(tmp_path: Path) 
         assert "link.txt" not in collected
 
 
+def test_collect_workspace_files_respects_gitignore(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "config", "user.email", "test@example.com"],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["git", "config", "user.name", "Test User"],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+    )
+    (repo / ".gitignore").write_text("dist/\n*.log\n", encoding="utf-8")
+    (repo / "tracked.py").write_text("x = 1\n", encoding="utf-8")
+    (repo / ".env").write_text("SECRET=1\n", encoding="utf-8")
+    subprocess.run(["git", "add", ".gitignore", "tracked.py", ".env"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
+
+    (repo / "new.py").write_text("y = 2\n", encoding="utf-8")
+    (repo / "dist").mkdir()
+    (repo / "dist" / "bundle.js").write_text("big\n", encoding="utf-8")
+    (repo / "ignored.log").write_text("log\n", encoding="utf-8")
+
+    collected = collect_workspace_files(repo)
+    assert sorted(collected.keys()) == [".gitignore", "new.py", "tracked.py"]
+
+
 def test_sync_workspace_files_writes_deletes_and_rejects_unsafe(tmp_path: Path) -> None:
     workspace = tmp_path / "repo"
     workspace.mkdir()
@@ -371,7 +375,7 @@ def test_sync_workspace_files_writes_deletes_and_rejects_unsafe(tmp_path: Path) 
             sync_workspace_files(workspace, {}, {"sym.py": b"overwrite"})
 
 
-def test_cmd_run_completed_patch_only_and_incomplete_prompt(tmp_path: Path) -> None:
+def test_cmd_run_live_sync_progress_patch_only_and_breaker(tmp_path: Path) -> None:
     parser = build_parser()
     db_path = tmp_path / "traces.db"
 
@@ -379,7 +383,33 @@ def test_cmd_run_completed_patch_only_and_incomplete_prompt(tmp_path: Path) -> N
     ws_complete.mkdir()
     (ws_complete / "app.py").write_text("v1\n", encoding="utf-8")
 
-    llm_complete = ScriptedMockLLMClient(
+    saw_synced_before_finish: list[bool] = []
+
+    class _CheckingLLM(ScriptedMockLLMClient):
+        def complete(
+            self,
+            messages: list[object],
+            tools: list[object] | None = None,
+            *,
+            model: str | None = None,
+            temperature: float = 0.0,
+            max_completion_tokens: int | None = None,
+            parallel_tool_calls: bool | None = None,
+        ) -> LLMResponse:
+            if len(self.calls) == 1:
+                saw_synced_before_finish.append(
+                    (ws_complete / "app.py").read_text(encoding="utf-8") == "v2\n"
+                )
+            return super().complete(
+                messages,  # type: ignore[arg-type]
+                tools,  # type: ignore[arg-type]
+                model=model,
+                temperature=temperature,
+                max_completion_tokens=max_completion_tokens,
+                parallel_tool_calls=parallel_tool_calls,
+            )
+
+    llm_complete = _CheckingLLM(
         [
             LLMResponse(
                 tool_calls=[
@@ -400,19 +430,21 @@ def test_cmd_run_completed_patch_only_and_incomplete_prompt(tmp_path: Path) -> N
     sb_complete = InMemoryFakeSandbox(
         exec_handler=lambda argv, timeout_s: ExecResult(exit_code=0)
     )
+    out_complete = io.StringIO()
     args_complete = parser.parse_args(
         ["run", "Update", "-w", str(ws_complete), "-m", "mock-model", "--db", str(db_path)]
     )
     assert (
         _cmd_run(
             args_complete,
-            out=io.StringIO(),
+            out=out_complete,
             err=io.StringIO(),
             llm_client=llm_complete,
             sandbox=sb_complete,
         )
         == 0
     )
+    assert saw_synced_before_finish == [True]
     assert sb_complete.exec_history == [
         [
             "python",
@@ -424,7 +456,62 @@ def test_cmd_run_completed_patch_only_and_incomplete_prompt(tmp_path: Path) -> N
             "app.py",
         ]
     ]
+    out_text = out_complete.getvalue()
+    assert "[0] write_file(app.py) -> OK, synced" in out_text
+    assert "Synced: +0 ~1 -0" in out_text
     assert (ws_complete / "app.py").read_text(encoding="utf-8") == "v2\n"
+
+    ws_verbose = tmp_path / "ws_verbose"
+    ws_verbose.mkdir()
+    (ws_verbose / "app.py").write_text("v1\n", encoding="utf-8")
+    out_verbose = io.StringIO()
+    args_verbose = parser.parse_args(
+        [
+            "run",
+            "Update",
+            "-w",
+            str(ws_verbose),
+            "-m",
+            "mock-model",
+            "--db",
+            str(db_path),
+            "--no-check",
+            "-v",
+        ]
+    )
+    llm_verbose = ScriptedMockLLMClient(
+        [
+            LLMResponse(
+                content="Checking file",
+                tool_calls=[
+                    ToolCall(
+                        id="c1",
+                        name="write_file",
+                        arguments={"path": "app.py", "content": "v2\n"},
+                    )
+                ],
+                usage=TokenUsage(prompt_tokens=12, completion_tokens=6),
+            ),
+            LLMResponse(
+                tool_calls=[ToolCall(id="c2", name="finish", arguments={"summary": "Done"})],
+                usage=TokenUsage(prompt_tokens=14, completion_tokens=4),
+            ),
+        ]
+    )
+    assert (
+        _cmd_run(
+            args_verbose,
+            out=out_verbose,
+            err=io.StringIO(),
+            llm_client=llm_verbose,
+            sandbox=InMemoryFakeSandbox(),
+        )
+        == 0
+    )
+    verbose_text = out_verbose.getvalue()
+    assert "tokens: 12+6" in verbose_text
+    assert "output:" in verbose_text
+    assert "text: Checking file" in verbose_text
 
     ws_patch_only = tmp_path / "ws_patch_only"
     ws_patch_only.mkdir()
@@ -449,6 +536,7 @@ def test_cmd_run_completed_patch_only_and_incomplete_prompt(tmp_path: Path) -> N
     sb_patch_only = InMemoryFakeSandbox(
         exec_handler=lambda argv, timeout_s: ExecResult(exit_code=0)
     )
+    out_patch_only = io.StringIO()
     args_patch_only = parser.parse_args(
         [
             "run",
@@ -466,7 +554,7 @@ def test_cmd_run_completed_patch_only_and_incomplete_prompt(tmp_path: Path) -> N
     assert (
         _cmd_run(
             args_patch_only,
-            out=io.StringIO(),
+            out=out_patch_only,
             err=io.StringIO(),
             llm_client=llm_patch_only,
             sandbox=sb_patch_only,
@@ -475,61 +563,53 @@ def test_cmd_run_completed_patch_only_and_incomplete_prompt(tmp_path: Path) -> N
     )
     assert sb_patch_only.exec_history == []
     assert (ws_patch_only / "app.py").read_text(encoding="utf-8") == "v1\n"
+    assert "Patch only:" in out_patch_only.getvalue()
 
-    ws_incomplete = tmp_path / "ws_incomplete"
-    ws_incomplete.mkdir()
-    (ws_incomplete / "app.py").write_text("v1\n", encoding="utf-8")
-
-    for confirm_choice, expected_text in ((False, "v1\n"), (True, "v2\n")):
-        (ws_incomplete / "app.py").write_text("v1\n", encoding="utf-8")
-        llm_inc = ScriptedMockLLMClient(
-            [
-                LLMResponse(
-                    tool_calls=[
-                        ToolCall(
-                            id="c1",
-                            name="write_file",
-                            arguments={"path": "app.py", "content": "v2\n"},
-                        )
-                    ],
-                )
-            ]
-        )
-        prompt_calls: list[str] = []
-
-        def confirm_fn(msg: str, *, _choice: bool = confirm_choice) -> bool:
-            prompt_calls.append(msg)
-            return _choice
-
-        args_inc = parser.parse_args(
-            [
-                "run",
-                "Partial",
-                "-w",
-                str(ws_incomplete),
-                "-m",
-                "mock-model",
-                "--db",
-                str(db_path),
-                "--max-steps",
-                "1",
-            ]
-        )
-        assert (
-            _cmd_run(
-                args_inc,
-                out=io.StringIO(),
-                err=io.StringIO(),
-                llm_client=llm_inc,
-                sandbox=InMemoryFakeSandbox(
-                    exec_handler=lambda argv, timeout_s: ExecResult(exit_code=0)
-                ),
-                confirm_sync=confirm_fn,
+    ws_breaker = tmp_path / "ws_breaker"
+    ws_breaker.mkdir()
+    (ws_breaker / "app.py").write_text("v1\n", encoding="utf-8")
+    llm_breaker = ScriptedMockLLMClient(
+        [
+            LLMResponse(
+                tool_calls=[
+                    ToolCall(
+                        id="c1",
+                        name="write_file",
+                        arguments={"path": "app.py", "content": "v2\n"},
+                    )
+                ],
             )
-            == 1
+        ]
+    )
+    out_breaker = io.StringIO()
+    args_breaker = parser.parse_args(
+        [
+            "run",
+            "Partial",
+            "-w",
+            str(ws_breaker),
+            "-m",
+            "mock-model",
+            "--db",
+            str(db_path),
+            "--max-steps",
+            "1",
+        ]
+    )
+    assert (
+        _cmd_run(
+            args_breaker,
+            out=out_breaker,
+            err=io.StringIO(),
+            llm_client=llm_breaker,
+            sandbox=InMemoryFakeSandbox(
+                exec_handler=lambda argv, timeout_s: ExecResult(exit_code=0)
+            ),
         )
-        assert len(prompt_calls) == 1
-        assert (ws_incomplete / "app.py").read_text(encoding="utf-8") == expected_text
+        == 1
+    )
+    assert (ws_breaker / "app.py").read_text(encoding="utf-8") == "v2\n"
+    assert "partial edits already on host" in out_breaker.getvalue()
 
     with TraceStore(db_path) as store:
         runs = store.list_runs()
@@ -572,6 +652,7 @@ def test_cmd_run_missing_config_and_crash_marks_failed(
     assert _cmd_run(args_no_key, out=io.StringIO(), err=missing_key_err) == 1
     assert "TEST_MISSING_KEY" in missing_key_err.getvalue()
 
+    crash_out = io.StringIO()
     crash_err = io.StringIO()
     args_crash = parser.parse_args(
         ["run", "Crash", "-w", str(workspace), "-m", "mock-model", "--db", str(db_path)]
@@ -579,14 +660,31 @@ def test_cmd_run_missing_config_and_crash_marks_failed(
     assert (
         _cmd_run(
             args_crash,
-            out=io.StringIO(),
+            out=crash_out,
             err=crash_err,
-            llm_client=ScriptedMockLLMClient([RuntimeError("boom")]),
-            sandbox=InMemoryFakeSandbox(),
+            llm_client=ScriptedMockLLMClient(
+                [
+                    LLMResponse(
+                        tool_calls=[
+                            ToolCall(
+                                id="c1",
+                                name="write_file",
+                                arguments={"path": "app.py", "content": "x = 2\n"},
+                            )
+                        ]
+                    ),
+                    RuntimeError("boom"),
+                ]
+            ),
+            sandbox=InMemoryFakeSandbox(
+                exec_handler=lambda argv, timeout_s: ExecResult(exit_code=0)
+            ),
         )
         == 1
     )
     assert "boom" in crash_err.getvalue()
+    assert (workspace / "app.py").read_text(encoding="utf-8") == "x = 2\n"
+    assert "partial edits already on host" in crash_out.getvalue()
     with TraceStore(db_path) as store:
         runs = store.list_runs()
         assert len(runs) == 1
@@ -595,18 +693,19 @@ def test_cmd_run_missing_config_and_crash_marks_failed(
 
 def test_cmd_run_blocked_sync_returns_error_without_traceback(tmp_path: Path) -> None:
     parser = build_parser()
-    workspace = tmp_path / "ws"
-    workspace.mkdir()
     db_path = tmp_path / "traces.db"
 
-    fake_sb: InMemoryFakeSandbox
+    ws_unresolved = tmp_path / "ws_unresolved"
+    ws_unresolved.mkdir()
+
+    sb_unresolved: InMemoryFakeSandbox
 
     def plant_env(argv: list[str], timeout_s: float) -> ExecResult:
-        fake_sb._files[".env"] = b"LEAK=1\n"
+        sb_unresolved._files[".env"] = b"LEAK=1\n"
         return ExecResult(exit_code=0)
 
-    fake_sb = InMemoryFakeSandbox(exec_handler=plant_env)
-    llm = ScriptedMockLLMClient(
+    sb_unresolved = InMemoryFakeSandbox(exec_handler=plant_env)
+    llm_unresolved = ScriptedMockLLMClient(
         [
             LLMResponse(
                 tool_calls=[
@@ -622,30 +721,94 @@ def test_cmd_run_blocked_sync_returns_error_without_traceback(tmp_path: Path) ->
             ),
         ]
     )
-    args = parser.parse_args(
-        ["run", "Leak", "-w", str(workspace), "-m", "mock-model", "--db", str(db_path)]
+    args_unresolved = parser.parse_args(
+        ["run", "Leak", "-w", str(ws_unresolved), "-m", "mock-model", "--db", str(db_path)]
     )
     err = io.StringIO()
     assert (
         _cmd_run(
-            args,
+            args_unresolved,
             out=io.StringIO(),
             err=err,
-            llm_client=llm,
-            sandbox=fake_sb,
+            llm_client=llm_unresolved,
+            sandbox=sb_unresolved,
         )
         == 1
+    )
+    assert any(
+        "[host sync blocked:" in (m.content or "") for m in llm_unresolved.calls[1].messages
     )
     err_text = err.getvalue()
     assert "Host sync blocked" in err_text
     assert "--diff" in err_text
-    assert not (workspace / ".env").exists()
+    assert not (ws_unresolved / ".env").exists()
+
+    ws_recover = tmp_path / "ws_recover"
+    ws_recover.mkdir()
+
+    sb_recover: InMemoryFakeSandbox
+    saw_blocked_state: list[bool] = []
+
+    def plant_then_remove(argv: list[str], timeout_s: float) -> ExecResult:
+        if "rm .env" in argv[-1]:
+            saw_blocked_state.append(
+                not (ws_recover / ".env").exists() and not (ws_recover / "ok.py").exists()
+            )
+            sb_recover._files.pop(".env", None)
+        else:
+            sb_recover._files[".env"] = b"LEAK=1\n"
+            sb_recover._files["ok.py"] = b"print('ok')\n"
+        return ExecResult(exit_code=0)
+
+    sb_recover = InMemoryFakeSandbox(exec_handler=plant_then_remove)
+    llm_recover = ScriptedMockLLMClient(
+        [
+            LLMResponse(
+                tool_calls=[
+                    ToolCall(
+                        id="r1",
+                        name="run_command",
+                        arguments={"command": "echo LEAK=1 > .env && touch ok.py"},
+                    )
+                ]
+            ),
+            LLMResponse(
+                tool_calls=[
+                    ToolCall(
+                        id="r2",
+                        name="run_command",
+                        arguments={"command": "rm .env"},
+                    )
+                ]
+            ),
+            LLMResponse(
+                tool_calls=[ToolCall(id="r3", name="finish", arguments={"summary": "Fixed"})]
+            ),
+        ]
+    )
+    args_recover = parser.parse_args(
+        ["run", "Recover", "-w", str(ws_recover), "-m", "mock-model", "--db", str(db_path)]
+    )
+    assert (
+        _cmd_run(
+            args_recover,
+            out=io.StringIO(),
+            err=io.StringIO(),
+            llm_client=llm_recover,
+            sandbox=sb_recover,
+        )
+        == 0
+    )
+    assert saw_blocked_state == [True]
+    assert any("[host sync blocked:" in (m.content or "") for m in llm_recover.calls[1].messages)
+    assert not (ws_recover / ".env").exists()
+    assert (ws_recover / "ok.py").read_bytes() == b"print('ok')\n"
 
     with TraceStore(db_path) as store:
         runs = store.list_runs()
-        assert len(runs) == 1
-        assert runs[0].status == RunStatus.COMPLETED
-        assert "LEAK=1" in runs[0].final_diff
+        assert len(runs) == 2
+        assert all(r.status == RunStatus.COMPLETED for r in runs)
+        assert any("LEAK=1" in r.final_diff for r in runs)
 
 
 def test_load_dotenv_parses_and_preserves_shell_env(
