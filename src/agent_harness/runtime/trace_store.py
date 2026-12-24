@@ -347,6 +347,15 @@ class TraceStore:
                 (step.prompt_tokens + step.completion_tokens, step.run_id),
             )
 
+    def add_run_tokens(self, run_id: str, delta_tokens: int) -> None:
+        if delta_tokens <= 0:
+            return
+        with self._write_transaction() as conn:
+            conn.execute(
+                "UPDATE runs SET total_tokens = total_tokens + ? WHERE run_id = ?",
+                (delta_tokens, run_id),
+            )
+
     def finish_run(
         self,
         run_id: str,

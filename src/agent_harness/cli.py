@@ -24,6 +24,7 @@ from agent_harness.runtime.agent_loop import (
     make_post_edit_check_hook,
 )
 from agent_harness.runtime.breakers import CircuitBreaker
+from agent_harness.runtime.compaction import CompactionEvent
 from agent_harness.runtime.paths import (
     PROTECTED_WORKSPACE_DIRS,
     UnsafePathError,
@@ -576,13 +577,34 @@ def _cmd_run(
                         sync_notes=syncer.notes,
                     )
 
+                def on_compaction(event: CompactionEvent) -> None:
+                    delta = event.prompt_tokens + event.completion_tokens
+                    if delta > 0:
+                        store.add_run_tokens(run_id, delta)
+                    if event.stage == "tool_clear":
+                        out.write(
+                            f"[compact] cleared {event.affected_messages} old tool output(s) "
+                            f"(-{event.chars_saved} chars)\n"
+                        )
+                    else:
+                        elapsed = f"{event.latency_ms / 1000.0:.1f}s"
+                        out.write(
+                            f"[compact] summarized {event.affected_messages} older message(s) "
+                            f"(-{event.chars_saved} chars, {elapsed})\n"
+                        )
+                    out.flush()
+
                 loop = AgentLoop(
                     llm=active_llm,
                     sandbox=active_sandbox,
-                    config=AgentLoopConfig(model=model),
+                    config=AgentLoopConfig(
+                        model=model,
+                        compact_at_tokens=args.compact_at_tokens,
+                    ),
                     post_tool_hook=syncer.post_tool_hook,
                     breaker=breaker,
                     on_turn=on_turn,
+                    on_compaction=on_compaction,
                 )
 
                 try:
@@ -796,6 +818,12 @@ def build_parser() -> argparse.ArgumentParser:
     run_parser.add_argument("--max-tokens", type=int, default=None)
     run_parser.add_argument("--max-wall-time-s", type=float, default=None)
     run_parser.add_argument("--max-tool-errors", type=int, default=4)
+    run_parser.add_argument(
+        "--compact-at-tokens",
+        type=int,
+        default=None,
+        help="Proactively compact older turns when prompt tokens reach this threshold.",
+    )
     run_parser.add_argument(
         "--no-check",
         action="store_true",

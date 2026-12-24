@@ -61,6 +61,7 @@ def test_build_parser_subcommands_and_defaults() -> None:
     assert run_defaults.max_tokens is None
     assert run_defaults.max_wall_time_s is None
     assert run_defaults.max_tool_errors == 4
+    assert run_defaults.compact_at_tokens is None
     assert run_defaults.no_check is False
     assert run_defaults.patch_only is False
     assert run_defaults.verbose is False
@@ -87,6 +88,8 @@ def test_build_parser_subcommands_and_defaults() -> None:
             "30.5",
             "--max-tool-errors",
             "2",
+            "--compact-at-tokens",
+            "40000",
             "--no-check",
             "--patch-only",
             "-v",
@@ -101,6 +104,7 @@ def test_build_parser_subcommands_and_defaults() -> None:
     assert run_explicit.max_tokens == 2000
     assert run_explicit.max_wall_time_s == 30.5
     assert run_explicit.max_tool_errors == 2
+    assert run_explicit.compact_at_tokens == 40000
     assert run_explicit.no_check is True
     assert run_explicit.patch_only is True
     assert run_explicit.verbose is True
@@ -891,3 +895,80 @@ def test_load_dotenv_parses_and_preserves_shell_env(
         runs = store.list_runs()
         assert len(runs) == 1
         assert runs[0].model == "dotenv-model"
+
+
+def test_cmd_run_compaction_logs_and_counts_tokens(tmp_path: Path) -> None:
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    big_text = "alpha line\n" * 100
+    (workspace / "big.txt").write_text(big_text, encoding="utf-8")
+    (workspace / "small.txt").write_text("ok\n", encoding="utf-8")
+    db_path = tmp_path / "traces.db"
+
+    parser = build_parser()
+    args = parser.parse_args(
+        [
+            "run",
+            "Inspect",
+            "-w",
+            str(workspace),
+            "-m",
+            "mock-model",
+            "--db",
+            str(db_path),
+            "--compact-at-tokens",
+            "300",
+        ]
+    )
+    llm = ScriptedMockLLMClient(
+        [
+            LLMResponse(
+                tool_calls=[ToolCall(id="c0", name="read_file", arguments={"path": "big.txt"})],
+                usage=TokenUsage(prompt_tokens=100, completion_tokens=10),
+            ),
+            LLMResponse(
+                tool_calls=[ToolCall(id="c1", name="read_file", arguments={"path": "small.txt"})],
+                usage=TokenUsage(prompt_tokens=200, completion_tokens=10),
+            ),
+            LLMResponse(
+                tool_calls=[ToolCall(id="c2", name="read_file", arguments={"path": "small.txt"})],
+                usage=TokenUsage(prompt_tokens=300, completion_tokens=10),
+            ),
+            LLMResponse(
+                tool_calls=[ToolCall(id="c3", name="read_file", arguments={"path": "small.txt"})],
+                usage=TokenUsage(prompt_tokens=350, completion_tokens=10),
+            ),
+            LLMResponse(
+                content="Summarized earlier reads.",
+                usage=TokenUsage(prompt_tokens=80, completion_tokens=20),
+                latency_ms=400.0,
+            ),
+            LLMResponse(
+                tool_calls=[ToolCall(id="c4", name="finish", arguments={"summary": "Done"})],
+                usage=TokenUsage(prompt_tokens=150, completion_tokens=10),
+            ),
+        ]
+    )
+    out = io.StringIO()
+    assert (
+        _cmd_run(
+            args,
+            out=out,
+            err=io.StringIO(),
+            llm_client=llm,
+            sandbox=InMemoryFakeSandbox(),
+        )
+        == 0
+    )
+    out_text = out.getvalue()
+    assert "[compact] cleared 1 old tool output(s)" in out_text
+    assert "[compact] summarized 4 older message(s)" in out_text
+
+    with TraceStore(db_path) as store:
+        runs = store.list_runs()
+        assert len(runs) == 1
+        assert runs[0].total_tokens == (
+            100 + 10 + 200 + 10 + 300 + 10 + 350 + 10 + 80 + 20 + 150 + 10
+        )
+        raw_messages = store.get_messages(runs[0].run_id)
+        assert any("alpha line" in (m.content or "") for m in raw_messages)
