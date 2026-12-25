@@ -14,6 +14,7 @@ from agent_harness.runtime.compaction import (
     clear_old_tool_outputs,
     summarize_older_turns,
 )
+from agent_harness.runtime.packages import MAX_PACKAGES_PER_REQUEST, PackageManager
 from agent_harness.runtime.paths import UnsafePathError, validate_writable_workspace_path
 from agent_harness.runtime.policy import ApprovalFn, ToolPolicy
 from agent_harness.runtime.sandbox import SandboxProtocol
@@ -84,6 +85,14 @@ class WebSearchArgs(BaseModel):
 
     query: str = Field(min_length=1, max_length=DEFAULT_MAX_QUERY_CHARS)
     max_results: int = Field(default=5, ge=1, le=10)
+
+
+class RequestPackageArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    packages: list[str] = Field(min_length=1, max_length=MAX_PACKAGES_PER_REQUEST)
+    manager: PackageManager = "pip"
+    reason: str | None = None
 
 
 PostToolHook = Callable[[ToolCall, ToolResult, SandboxProtocol], ToolResult]
@@ -351,6 +360,15 @@ def _handle_run_command(args: RunCommandArgs, sandbox: SandboxProtocol) -> str:
     return "\n".join(parts)
 
 
+def _handle_request_package(args: RequestPackageArgs, sandbox: SandboxProtocol) -> str:
+    image_id = sandbox.install_packages(args.packages, manager=args.manager)
+    pkg_list = ", ".join(args.packages)
+    return (
+        f"Installed {args.manager} package(s): {pkg_list}. "
+        f"Sandbox restarted on derived image {image_id[:19]} with /workspace preserved."
+    )
+
+
 def register_web_search_tool(registry: ToolRegistry, provider: WebSearchProvider) -> None:
     def _handle_web_search(args: WebSearchArgs, sandbox: SandboxProtocol) -> str:
         results = provider.search(args.query, max_results=args.max_results)
@@ -411,6 +429,16 @@ def build_default_registry(*, web_search: WebSearchProvider | None = None) -> To
         description="Execute a shell command inside the sandbox.",
         args_model=RunCommandArgs,
         handler=_handle_run_command,
+    )
+    registry.register(
+        name="request_package",
+        description=(
+            "Request host-mediated installation of pip or apt packages into a derived "
+            "ephemeral sandbox image, preserving /workspace while keeping the container offline. "
+            "Always requires user approval."
+        ),
+        args_model=RequestPackageArgs,
+        handler=_handle_request_package,
     )
     if web_search is not None:
         register_web_search_tool(registry, web_search)

@@ -10,15 +10,20 @@ import threading
 import time
 import uuid
 from collections import deque
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import PurePosixPath
 from typing import Any, Protocol, Self
 
 import docker
-from docker.errors import NotFound
+from docker.errors import APIError, BuildError, NotFound
 from docker.types import Mount
 
+from agent_harness.runtime.packages import (
+    PackageManager,
+    render_package_dockerfile,
+    validate_package_specs,
+)
 from agent_harness.runtime.paths import (
     UnsafePathError,
     normalize_workspace_path,
@@ -41,6 +46,7 @@ _EXIT_SYMLINK = 10
 _EXIT_NOT_FOUND = 11
 _EXIT_WRONG_TYPE = 12
 _HARD_TIMEOUT_GRACE_S = 5.0
+_BUILD_ERROR_MAX_CHARS = 600
 
 _CHECK_PATH_SCRIPT = """
 import os, sys
@@ -298,6 +304,13 @@ class SandboxProtocol(Protocol):
 
     def exec(self, argv: list[str], *, timeout_s: float = 30.0) -> ExecResult: ...
 
+    def install_packages(
+        self,
+        packages: Sequence[str],
+        *,
+        manager: PackageManager = "pip",
+    ) -> str: ...
+
 
 class InMemoryFakeSandbox:
     def __init__(
@@ -316,6 +329,7 @@ class InMemoryFakeSandbox:
         self._image_id = image_id
         self._started = False
         self.exec_history: list[list[str]] = []
+        self.installed_packages: list[tuple[PackageManager, list[str]]] = []
 
     @property
     def image_id(self) -> str | None:
@@ -464,6 +478,18 @@ class InMemoryFakeSandbox:
             raise SandboxError("No scripted ExecResult remaining in InMemoryFakeSandbox")
         return self._exec_queue.popleft()
 
+    def install_packages(
+        self,
+        packages: Sequence[str],
+        *,
+        manager: PackageManager = "pip",
+    ) -> str:
+        self._require_started()
+        validated = validate_package_specs(packages, manager=manager)
+        self.installed_packages.append((manager, validated))
+        self._image_id = f"{self._image_id}+{manager}:{','.join(validated)}"
+        return self._image_id
+
 
 class DockerSandbox:
     def __init__(
@@ -483,6 +509,8 @@ class DockerSandbox:
         self._container: Any | None = None
         self._volume: Any | None = None
         self._image_id: str | None = None
+        self._ephemeral_images: list[str] = []
+        self._build_counter = 0
         self._started = False
         self._oom_kill_count = 0
 
@@ -506,6 +534,44 @@ class DockerSandbox:
             raise SandboxNotStartedError("DockerSandbox is not started")
         return self._client, self._container
 
+    def _managed_labels(self) -> dict[str, str]:
+        return {
+            MANAGED_LABEL_KEY: "true",
+            RUN_ID_LABEL_KEY: self.run_id,
+        }
+
+    def _spawn_container(self, client: Any, image_ref: str) -> Any:
+        # Explicit Mount avoids populating HostConfig["Binds"].
+        workspace_mount = Mount(
+            target=WORKSPACE_DIR,
+            source=self.volume_name,
+            type="volume",
+        )
+        tmp_opts = (
+            f"rw,noexec,nosuid,uid={SANDBOX_UID},"
+            f"gid={SANDBOX_GID},size={self.config.tmp_size}"
+        )
+        return client.containers.run(
+            image_ref,
+            command=["sleep", "infinity"],
+            name=f"agent-harness-ctr-{self.run_id}-{self._build_counter}",
+            labels=self._managed_labels(),
+            detach=True,
+            init=True,
+            network_mode="none",
+            user=f"{SANDBOX_UID}:{SANDBOX_GID}",
+            read_only=True,
+            cap_drop=["ALL"],
+            security_opt=["no-new-privileges:true"],
+            mem_limit=self.config.mem_limit,
+            memswap_limit=self.config.memswap_limit,
+            nano_cpus=self.config.nano_cpus,
+            pids_limit=self.config.pids_limit,
+            mounts=[workspace_mount],
+            tmpfs={"/tmp": tmp_opts},
+            working_dir=WORKSPACE_DIR,
+        )
+
     def start(self) -> None:
         if self._started:
             return
@@ -514,43 +580,12 @@ class DockerSandbox:
 
         image = self._client.images.get(self.config.image)
         self._image_id = str(image.id)
-        labels = {
-            MANAGED_LABEL_KEY: "true",
-            RUN_ID_LABEL_KEY: self.run_id,
-        }
-
-        self._volume = self._client.volumes.create(name=self.volume_name, labels=labels)
+        self._volume = self._client.volumes.create(
+            name=self.volume_name,
+            labels=self._managed_labels(),
+        )
         try:
-            # Explicit Mount avoids populating HostConfig["Binds"].
-            workspace_mount = Mount(
-                target=WORKSPACE_DIR,
-                source=self.volume_name,
-                type="volume",
-            )
-            tmp_opts = (
-                f"rw,noexec,nosuid,uid={SANDBOX_UID},"
-                f"gid={SANDBOX_GID},size={self.config.tmp_size}"
-            )
-            self._container = self._client.containers.run(
-                self.config.image,
-                command=["sleep", "infinity"],
-                name=f"agent-harness-ctr-{self.run_id}",
-                labels=labels,
-                detach=True,
-                init=True,
-                network_mode="none",
-                user=f"{SANDBOX_UID}:{SANDBOX_GID}",
-                read_only=True,
-                cap_drop=["ALL"],
-                security_opt=["no-new-privileges:true"],
-                mem_limit=self.config.mem_limit,
-                memswap_limit=self.config.memswap_limit,
-                nano_cpus=self.config.nano_cpus,
-                pids_limit=self.config.pids_limit,
-                mounts=[workspace_mount],
-                tmpfs={"/tmp": tmp_opts},
-                working_dir=WORKSPACE_DIR,
-            )
+            self._container = self._spawn_container(self._client, self.config.image)
             self._started = True
             self._oom_kill_count = 0
         except Exception:
@@ -558,10 +593,15 @@ class DockerSandbox:
             raise
 
     def close(self) -> None:
+        client = self._client
         container = self._container
         volume = self._volume
+        ephemeral_images = list(self._ephemeral_images)
+        attempted_build = self._build_counter > 0
         self._container = None
         self._volume = None
+        self._ephemeral_images.clear()
+        self._build_counter = 0
         self._started = False
         self._oom_kill_count = 0
 
@@ -575,6 +615,22 @@ class DockerSandbox:
                 volume.remove(force=True)
             except NotFound:
                 pass
+        if client is not None:
+            for image_id in reversed(ephemeral_images):
+                try:
+                    client.images.remove(image=image_id, force=True)
+                except (NotFound, APIError):
+                    pass
+            if attempted_build:
+                label_filters = [
+                    f"{MANAGED_LABEL_KEY}=true",
+                    f"{RUN_ID_LABEL_KEY}={self.run_id}",
+                ]
+                for image in client.images.list(filters={"label": label_filters}):
+                    try:
+                        client.images.remove(image=image.id, force=True)
+                    except (NotFound, APIError):
+                        pass
 
     def seed_files(self, files: dict[str, bytes]) -> None:
         _, container = self._require_started()
@@ -842,6 +898,66 @@ class DockerSandbox:
             check_oom=True,
         )
 
+    def install_packages(
+        self,
+        packages: Sequence[str],
+        *,
+        manager: PackageManager = "pip",
+    ) -> str:
+        client, old_container = self._require_started()
+        validated = validate_package_specs(packages, manager=manager)
+        base_image = self._image_id or self.config.image
+        dockerfile = render_package_dockerfile(base_image, validated, manager=manager)
+        self._build_counter += 1
+        tag = f"agent-harness-pkg-{self.run_id}:{self._build_counter}"
+
+        try:
+            new_image, _ = client.images.build(
+                fileobj=io.BytesIO(dockerfile.encode("utf-8")),
+                tag=tag,
+                labels=self._managed_labels(),
+                rm=True,
+                forcerm=True,
+            )
+        except BuildError as exc:
+            chunks: list[str] = []
+            for entry in exc.build_log:
+                if isinstance(entry, dict):
+                    text = entry.get("error") or entry.get("stream")
+                    if isinstance(text, str) and text.strip():
+                        chunks.append(text.strip())
+            detail = "\n".join(chunks) or str(exc)
+            if len(detail) > _BUILD_ERROR_MAX_CHARS:
+                detail = detail[-_BUILD_ERROR_MAX_CHARS:]
+            raise SandboxError(
+                f"Package install failed ({manager}: {', '.join(validated)}): {detail}"
+            ) from exc
+        except APIError as exc:
+            detail = str(exc)
+            if len(detail) > _BUILD_ERROR_MAX_CHARS:
+                detail = detail[-_BUILD_ERROR_MAX_CHARS:]
+            raise SandboxError(
+                f"Package install failed ({manager}: {', '.join(validated)}): {detail}"
+            ) from exc
+
+        new_image_id = str(new_image.id)
+        self._ephemeral_images.append(new_image_id)
+        try:
+            new_container = self._spawn_container(client, new_image_id)
+        except Exception as exc:
+            raise SandboxError(
+                f"Failed to start sandbox with new packages: {exc}"
+            ) from exc
+
+        self._container = new_container
+        self._image_id = new_image_id
+        self._oom_kill_count = 0
+        try:
+            old_container.remove(force=True)
+        except NotFound:
+            pass
+        return new_image_id
+
     def _exec_raw(
         self,
         argv: list[str],
@@ -966,6 +1082,12 @@ def prune_orphans(client: Any | None = None, *, run_id: str | None = None) -> tu
             volume.remove(force=True)
             removed_volumes += 1
         except NotFound:
+            pass
+
+    for image in docker_client.images.list(filters={"label": label_filters}):
+        try:
+            docker_client.images.remove(image=image.id, force=True)
+        except (NotFound, APIError):
             pass
 
     return removed_containers, removed_volumes

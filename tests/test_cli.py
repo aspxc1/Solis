@@ -1104,3 +1104,46 @@ def test_cmd_run_web_search_auto_and_ask_search(tmp_path: Path) -> None:
     )
     assert ask_provider.queries == []
     assert '[0] web_search("private info") -> ERR' in out_ask.getvalue()
+
+
+def test_cmd_run_request_package_denied_on_non_tty(tmp_path: Path) -> None:
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    db_path = tmp_path / "traces.db"
+    args = build_parser().parse_args(
+        ["run", "-w", str(workspace), "-m", "mock-model", "--db", str(db_path)]
+    )
+    llm = ScriptedMockLLMClient(
+        [
+            LLMResponse(
+                tool_calls=[
+                    ToolCall(
+                        id="pkg1",
+                        name="request_package",
+                        arguments={
+                            "packages": ["pyyaml", "httpx"],
+                            "reason": "parse config",
+                        },
+                    )
+                ]
+            ),
+            LLMResponse(content="Package denied."),
+        ]
+    )
+    sandbox = InMemoryFakeSandbox()
+    out = io.StringIO()
+    assert (
+        _cmd_run(
+            args,
+            out=out,
+            err=io.StringIO(),
+            in_stream=io.StringIO("install yaml\n"),
+            llm_client=llm,
+            sandbox=sandbox,
+        )
+        == 0
+    )
+    assert sandbox.installed_packages == []
+    assert (
+        '[0] request_package(pip: pyyaml, httpx — "parse config") -> ERR' in out.getvalue()
+    )

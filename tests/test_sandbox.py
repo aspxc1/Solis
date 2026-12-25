@@ -542,3 +542,133 @@ def test_docker_sandbox_search_files_ripgrep() -> None:
                 sb.search_files("root", path="sym")
     finally:
         prune_orphans(docker_client, run_id=run_id)
+
+
+@pytest.mark.docker
+def test_docker_sandbox_install_packages_preserves_workspace_and_cleans_up() -> None:
+    run_id = f"test-pkg-{uuid.uuid4().hex[:8]}"
+    docker_client = docker.from_env()
+    try:
+        with DockerSandbox(run_id=run_id, client=docker_client) as sb:
+            base_image_id = sb.image_id
+            sb.write_file("note.txt", "keep me\n")
+
+            new_image_id = sb.install_packages(["six"], manager="pip")
+            assert new_image_id != base_image_id
+            assert sb.image_id == new_image_id
+            assert sb.read_bytes("note.txt") == b"keep me\n"
+
+            check = sb.exec(["python", "-c", "import six; print(six.__version__)"])
+            assert check.exit_code == 0
+            assert check.stdout.strip() != ""
+
+            net_check = sb.exec(
+                [
+                    "python",
+                    "-c",
+                    (
+                        "import socket; "
+                        "s = socket.socket(); "
+                        "s.settimeout(2); "
+                        "s.connect(('1.1.1.1', 80))"
+                    ),
+                ]
+            )
+            assert net_check.exit_code != 0
+
+            with pytest.raises(SandboxError):
+                sb.install_packages(
+                    ["definitely-nonexistent-agent-harness-pkg-xyz"],
+                    manager="pip",
+                )
+            still_alive = sb.exec(["python", "-c", "print('alive')"])
+            assert still_alive.exit_code == 0
+            assert still_alive.stdout.strip() == "alive"
+            assert sb.read_bytes("note.txt") == b"keep me\n"
+
+        assert (
+            docker_client.containers.list(
+                all=True, filters={"label": f"{RUN_ID_LABEL_KEY}={run_id}"}
+            )
+            == []
+        )
+        assert (
+            docker_client.volumes.list(
+                filters={"label": f"{RUN_ID_LABEL_KEY}={run_id}"}
+            )
+            == []
+        )
+        assert (
+            docker_client.images.list(
+                filters={"label": f"{RUN_ID_LABEL_KEY}={run_id}"}
+            )
+            == []
+        )
+    finally:
+        prune_orphans(docker_client, run_id=run_id)
+
+
+def test_docker_sandbox_install_packages_keeps_old_container_when_spawn_fails() -> None:
+    class _FakeRemovable:
+        def __init__(self) -> None:
+            self.removed = False
+
+        def remove(self, *, force: bool = False) -> None:
+            self.removed = True
+
+    class _FakeImage:
+        def __init__(self, image_id: str) -> None:
+            self.id = image_id
+
+    old_container = _FakeRemovable()
+    volume = _FakeRemovable()
+    spawn_calls: list[tuple[str, str]] = []
+    removed_images: list[str] = []
+
+    class _FakeContainers:
+        def run(self, image_ref: str, *, name: str, **kwargs: object) -> _FakeRemovable:
+            spawn_calls.append((image_ref, name))
+            if len(spawn_calls) == 2:
+                raise RuntimeError("spawn boom")
+            return old_container
+
+    class _FakeVolumes:
+        def create(self, *, name: str, labels: dict[str, str]) -> _FakeRemovable:
+            return volume
+
+    class _FakeImages:
+        def get(self, name: str) -> _FakeImage:
+            return _FakeImage("sha256:base")
+
+        def build(self, **kwargs: object) -> tuple[_FakeImage, list[object]]:
+            return _FakeImage("sha256:new1"), []
+
+        def remove(self, *, image: str, force: bool = False) -> None:
+            removed_images.append(image)
+
+        def list(self, *, filters: dict[str, object]) -> list[_FakeImage]:
+            return []
+
+    class _FakeClient:
+        containers = _FakeContainers()
+        volumes = _FakeVolumes()
+        images = _FakeImages()
+
+    sb = DockerSandbox(run_id="spawn-fail", client=_FakeClient())
+    sb.start()
+    assert sb.image_id == "sha256:base"
+    assert spawn_calls[0][1] == "agent-harness-ctr-spawn-fail-0"
+
+    with pytest.raises(SandboxError, match="spawn boom"):
+        sb.install_packages(["six"])
+
+    assert spawn_calls[1] == ("sha256:new1", "agent-harness-ctr-spawn-fail-1")
+    assert old_container.removed is False
+    assert sb._container is old_container
+    assert sb.image_id == "sha256:base"
+    assert sb._started is True
+
+    sb.close()
+    assert old_container.removed is True
+    assert volume.removed is True
+    assert "sha256:new1" in removed_images

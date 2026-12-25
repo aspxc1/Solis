@@ -38,6 +38,7 @@ def test_default_registry_definitions_and_duplicate_rejection() -> None:
         "list_files",
         "search_files",
         "run_command",
+        "request_package",
     ]
     assert all(isinstance(d.parameters, dict) and bool(d.parameters) for d in defs)
 

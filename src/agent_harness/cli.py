@@ -421,6 +421,19 @@ def _format_tool_target(call: ToolCall) -> str:
         if len(query) > 60:
             query = f"{query[:60]}..."
         return json.dumps(query)
+    if call.name == "request_package":
+        manager = str(call.arguments.get("manager", "pip"))
+        raw_pkgs = call.arguments.get("packages")
+        if isinstance(raw_pkgs, list):
+            pkgs = ", ".join(str(p) for p in raw_pkgs)
+        else:
+            pkgs = str(raw_pkgs or "")
+        label = f"{manager}: {pkgs}"
+        reason = call.arguments.get("reason")
+        if isinstance(reason, str) and reason.strip():
+            clean_reason = " ".join(reason.split())
+            label = f'{label} — "{clean_reason}"'
+        return label
     return _format_preview(json.dumps(call.arguments, sort_keys=True))
 
 
@@ -528,9 +541,9 @@ def _cmd_run(
 
     registry = build_default_registry(web_search=active_search)
     stream_in = in_stream if in_stream is not None else sys.stdin
-    policy_rules: dict[str, PolicyDecision] = (
-        {"web_search": PolicyDecision.ASK} if args.ask_search else {}
-    )
+    policy_rules: dict[str, PolicyDecision] = {"request_package": PolicyDecision.ASK}
+    if args.ask_search:
+        policy_rules["web_search"] = PolicyDecision.ASK
     policy = ToolPolicy(policy_rules)
     approver = make_cli_approver(
         in_stream=stream_in,
