@@ -356,6 +356,29 @@ class TraceStore:
                 (delta_tokens, run_id),
             )
 
+    def append_messages(
+        self,
+        run_id: str,
+        messages: Sequence[ChatMessage],
+        *,
+        step_index: int | None = None,
+    ) -> None:
+        if not messages:
+            return
+        with self._write_transaction() as conn:
+            row = conn.execute(
+                "SELECT COALESCE(MAX(seq), -1) + 1 AS next_seq FROM messages WHERE run_id = ?",
+                (run_id,),
+            ).fetchone()
+            assert row is not None
+            self._insert_messages(
+                conn,
+                run_id,
+                messages,
+                start_seq=int(row["next_seq"]),
+                step_index=step_index,
+            )
+
     def finish_run(
         self,
         run_id: str,

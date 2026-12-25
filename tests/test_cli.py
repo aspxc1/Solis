@@ -49,9 +49,8 @@ def _try_symlink(link_path: Path, target: Path, *, target_is_directory: bool = F
 def test_build_parser_subcommands_and_defaults() -> None:
     parser = build_parser()
 
-    run_defaults = parser.parse_args(["run", "Fix bug"])
+    run_defaults = parser.parse_args(["run"])
     assert run_defaults.command == "run"
-    assert run_defaults.prompt == "Fix bug"
     assert run_defaults.workspace == Path(".")
     assert run_defaults.model is None
     assert run_defaults.base_url is None
@@ -63,13 +62,11 @@ def test_build_parser_subcommands_and_defaults() -> None:
     assert run_defaults.max_tool_errors == 4
     assert run_defaults.compact_at_tokens is None
     assert run_defaults.no_check is False
-    assert run_defaults.patch_only is False
     assert run_defaults.verbose is False
 
     run_explicit = parser.parse_args(
         [
             "run",
-            "Add test",
             "-w",
             "repo",
             "-m",
@@ -91,7 +88,6 @@ def test_build_parser_subcommands_and_defaults() -> None:
             "--compact-at-tokens",
             "40000",
             "--no-check",
-            "--patch-only",
             "-v",
         ]
     )
@@ -106,7 +102,6 @@ def test_build_parser_subcommands_and_defaults() -> None:
     assert run_explicit.max_tool_errors == 2
     assert run_explicit.compact_at_tokens == 40000
     assert run_explicit.no_check is True
-    assert run_explicit.patch_only is True
     assert run_explicit.verbose is True
 
     list_args = parser.parse_args(["list", "--db", "t.db", "--limit", "5"])
@@ -118,10 +113,6 @@ def test_build_parser_subcommands_and_defaults() -> None:
     assert show_args.command == "show"
     assert show_args.run_id == "run-123"
     assert show_args.db == Path("t.db")
-    assert show_args.diff is False
-
-    show_diff_args = parser.parse_args(["show", "run-123", "--diff"])
-    assert show_diff_args.diff is True
 
     prune_default = parser.parse_args(["prune"])
     assert prune_default.command == "prune"
@@ -135,7 +126,6 @@ def test_build_parser_subcommands_and_defaults() -> None:
     "argv",
     [
         [],
-        ["run"],
         ["show"],
     ],
 )
@@ -225,33 +215,6 @@ def test_cli_list_and_show(tmp_path: Path) -> None:
     assert "Status: completed" in show_text
     assert "write_file" in show_text
     assert "[OK] write_file: Wrote app.py" in show_text
-    assert patch_text not in show_text
-
-    show_diff_out = io.StringIO()
-    assert (
-        main(
-            ["show", "run-1", "--db", str(db_path), "--diff"],
-            out=show_diff_out,
-            err=io.StringIO(),
-        )
-        == 0
-    )
-    show_diff_text = show_diff_out.getvalue()
-    assert "Diff:" in show_diff_text
-    assert patch_text in show_diff_text
-
-    show_empty_diff_out = io.StringIO()
-    assert (
-        main(
-            ["show", "run-2", "--db", str(db_path), "--diff"],
-            out=show_empty_diff_out,
-            err=io.StringIO(),
-        )
-        == 0
-    )
-    show_empty_diff_text = show_empty_diff_out.getvalue()
-    assert "Steps: (none)" in show_empty_diff_text
-    assert "Diff: (empty)" in show_empty_diff_text
 
     missing_show_err = io.StringIO()
     assert (
@@ -379,7 +342,7 @@ def test_sync_workspace_files_writes_deletes_and_rejects_unsafe(tmp_path: Path) 
             sync_workspace_files(workspace, {}, {"sym.py": b"overwrite"})
 
 
-def test_cmd_run_live_sync_progress_patch_only_and_breaker(tmp_path: Path) -> None:
+def test_cmd_run_live_sync_progress_and_breaker(tmp_path: Path) -> None:
     parser = build_parser()
     db_path = tmp_path / "traces.db"
 
@@ -426,7 +389,7 @@ def test_cmd_run_live_sync_progress_patch_only_and_breaker(tmp_path: Path) -> No
                 usage=TokenUsage(prompt_tokens=10, completion_tokens=5),
             ),
             LLMResponse(
-                tool_calls=[ToolCall(id="c2", name="finish", arguments={"summary": "Updated"})],
+                content="Updated",
                 usage=TokenUsage(prompt_tokens=10, completion_tokens=5),
             ),
         ]
@@ -436,13 +399,14 @@ def test_cmd_run_live_sync_progress_patch_only_and_breaker(tmp_path: Path) -> No
     )
     out_complete = io.StringIO()
     args_complete = parser.parse_args(
-        ["run", "Update", "-w", str(ws_complete), "-m", "mock-model", "--db", str(db_path)]
+        ["run", "-w", str(ws_complete), "-m", "mock-model", "--db", str(db_path)]
     )
     assert (
         _cmd_run(
             args_complete,
             out=out_complete,
             err=io.StringIO(),
+            in_stream=io.StringIO("Update\n"),
             llm_client=llm_complete,
             sandbox=sb_complete,
         )
@@ -472,7 +436,6 @@ def test_cmd_run_live_sync_progress_patch_only_and_breaker(tmp_path: Path) -> No
     args_verbose = parser.parse_args(
         [
             "run",
-            "Update",
             "-w",
             str(ws_verbose),
             "-m",
@@ -497,7 +460,7 @@ def test_cmd_run_live_sync_progress_patch_only_and_breaker(tmp_path: Path) -> No
                 usage=TokenUsage(prompt_tokens=12, completion_tokens=6),
             ),
             LLMResponse(
-                tool_calls=[ToolCall(id="c2", name="finish", arguments={"summary": "Done"})],
+                content="Done",
                 usage=TokenUsage(prompt_tokens=14, completion_tokens=4),
             ),
         ]
@@ -507,6 +470,7 @@ def test_cmd_run_live_sync_progress_patch_only_and_breaker(tmp_path: Path) -> No
             args_verbose,
             out=out_verbose,
             err=io.StringIO(),
+            in_stream=io.StringIO("Update\n"),
             llm_client=llm_verbose,
             sandbox=InMemoryFakeSandbox(),
         )
@@ -516,58 +480,6 @@ def test_cmd_run_live_sync_progress_patch_only_and_breaker(tmp_path: Path) -> No
     assert "tokens: 12+6" in verbose_text
     assert "output:" in verbose_text
     assert "text: Checking file" in verbose_text
-
-    ws_patch_only = tmp_path / "ws_patch_only"
-    ws_patch_only.mkdir()
-    (ws_patch_only / "app.py").write_text("v1\n", encoding="utf-8")
-
-    llm_patch_only = ScriptedMockLLMClient(
-        [
-            LLMResponse(
-                tool_calls=[
-                    ToolCall(
-                        id="c1",
-                        name="write_file",
-                        arguments={"path": "app.py", "content": "v2\n"},
-                    )
-                ],
-            ),
-            LLMResponse(
-                tool_calls=[ToolCall(id="c2", name="finish", arguments={"summary": "Updated"})],
-            ),
-        ]
-    )
-    sb_patch_only = InMemoryFakeSandbox(
-        exec_handler=lambda argv, timeout_s: ExecResult(exit_code=0)
-    )
-    out_patch_only = io.StringIO()
-    args_patch_only = parser.parse_args(
-        [
-            "run",
-            "Update",
-            "-w",
-            str(ws_patch_only),
-            "-m",
-            "mock-model",
-            "--db",
-            str(db_path),
-            "--no-check",
-            "--patch-only",
-        ]
-    )
-    assert (
-        _cmd_run(
-            args_patch_only,
-            out=out_patch_only,
-            err=io.StringIO(),
-            llm_client=llm_patch_only,
-            sandbox=sb_patch_only,
-        )
-        == 0
-    )
-    assert sb_patch_only.exec_history == []
-    assert (ws_patch_only / "app.py").read_text(encoding="utf-8") == "v1\n"
-    assert "Patch only:" in out_patch_only.getvalue()
 
     ws_breaker = tmp_path / "ws_breaker"
     ws_breaker.mkdir()
@@ -589,7 +501,6 @@ def test_cmd_run_live_sync_progress_patch_only_and_breaker(tmp_path: Path) -> No
     args_breaker = parser.parse_args(
         [
             "run",
-            "Partial",
             "-w",
             str(ws_breaker),
             "-m",
@@ -605,6 +516,7 @@ def test_cmd_run_live_sync_progress_patch_only_and_breaker(tmp_path: Path) -> No
             args_breaker,
             out=out_breaker,
             err=io.StringIO(),
+            in_stream=io.StringIO("Partial\n"),
             llm_client=llm_breaker,
             sandbox=InMemoryFakeSandbox(
                 exec_handler=lambda argv, timeout_s: ExecResult(exit_code=0)
@@ -617,8 +529,7 @@ def test_cmd_run_live_sync_progress_patch_only_and_breaker(tmp_path: Path) -> No
 
     with TraceStore(db_path) as store:
         runs = store.list_runs()
-        assert len(runs) == 4
-        assert all("-v1" in r.final_diff and "+v2" in r.final_diff for r in runs)
+        assert len(runs) == 3
 
 
 def test_cmd_run_missing_config_and_crash_marks_failed(
@@ -633,7 +544,7 @@ def test_cmd_run_missing_config_and_crash_marks_failed(
 
     monkeypatch.delenv(DEFAULT_MODEL_ENV, raising=False)
     missing_model_err = io.StringIO()
-    args_no_model = parser.parse_args(["run", "Hi", "-w", str(workspace), "--db", str(db_path)])
+    args_no_model = parser.parse_args(["run", "-w", str(workspace), "--db", str(db_path)])
     assert _cmd_run(args_no_model, out=io.StringIO(), err=missing_model_err) == 1
     assert "Model is required" in missing_model_err.getvalue()
 
@@ -642,7 +553,6 @@ def test_cmd_run_missing_config_and_crash_marks_failed(
     args_no_key = parser.parse_args(
         [
             "run",
-            "Hi",
             "-w",
             str(workspace),
             "-m",
@@ -659,13 +569,14 @@ def test_cmd_run_missing_config_and_crash_marks_failed(
     crash_out = io.StringIO()
     crash_err = io.StringIO()
     args_crash = parser.parse_args(
-        ["run", "Crash", "-w", str(workspace), "-m", "mock-model", "--db", str(db_path)]
+        ["run", "-w", str(workspace), "-m", "mock-model", "--db", str(db_path)]
     )
     assert (
         _cmd_run(
             args_crash,
             out=crash_out,
             err=crash_err,
+            in_stream=io.StringIO("Crash\n"),
             llm_client=ScriptedMockLLMClient(
                 [
                     LLMResponse(
@@ -720,13 +631,11 @@ def test_cmd_run_blocked_sync_returns_error_without_traceback(tmp_path: Path) ->
                     )
                 ],
             ),
-            LLMResponse(
-                tool_calls=[ToolCall(id="c2", name="finish", arguments={"summary": "Wrote env"})],
-            ),
+            LLMResponse(content="Wrote env"),
         ]
     )
     args_unresolved = parser.parse_args(
-        ["run", "Leak", "-w", str(ws_unresolved), "-m", "mock-model", "--db", str(db_path)]
+        ["run", "-w", str(ws_unresolved), "-m", "mock-model", "--db", str(db_path)]
     )
     err = io.StringIO()
     assert (
@@ -734,6 +643,7 @@ def test_cmd_run_blocked_sync_returns_error_without_traceback(tmp_path: Path) ->
             args_unresolved,
             out=io.StringIO(),
             err=err,
+            in_stream=io.StringIO("Leak\n"),
             llm_client=llm_unresolved,
             sandbox=sb_unresolved,
         )
@@ -744,7 +654,7 @@ def test_cmd_run_blocked_sync_returns_error_without_traceback(tmp_path: Path) ->
     )
     err_text = err.getvalue()
     assert "Host sync blocked" in err_text
-    assert "--diff" in err_text
+    assert "harness show" in err_text
     assert not (ws_unresolved / ".env").exists()
 
     ws_recover = tmp_path / "ws_recover"
@@ -785,19 +695,18 @@ def test_cmd_run_blocked_sync_returns_error_without_traceback(tmp_path: Path) ->
                     )
                 ]
             ),
-            LLMResponse(
-                tool_calls=[ToolCall(id="r3", name="finish", arguments={"summary": "Fixed"})]
-            ),
+            LLMResponse(content="Fixed"),
         ]
     )
     args_recover = parser.parse_args(
-        ["run", "Recover", "-w", str(ws_recover), "-m", "mock-model", "--db", str(db_path)]
+        ["run", "-w", str(ws_recover), "-m", "mock-model", "--db", str(db_path)]
     )
     assert (
         _cmd_run(
             args_recover,
             out=io.StringIO(),
             err=io.StringIO(),
+            in_stream=io.StringIO("Recover\n"),
             llm_client=llm_recover,
             sandbox=sb_recover,
         )
@@ -812,7 +721,6 @@ def test_cmd_run_blocked_sync_returns_error_without_traceback(tmp_path: Path) ->
         runs = store.list_runs()
         assert len(runs) == 2
         assert all(r.status == RunStatus.COMPLETED for r in runs)
-        assert any("LEAK=1" in r.final_diff for r in runs)
 
 
 def test_load_dotenv_parses_and_preserves_shell_env(
@@ -872,19 +780,14 @@ def test_load_dotenv_parses_and_preserves_shell_env(
     workspace.mkdir()
     db_path = tmp_path / "traces.db"
     parser = build_parser()
-    args = parser.parse_args(["run", "Done", "-w", str(workspace), "--db", str(db_path)])
-    llm = ScriptedMockLLMClient(
-        [
-            LLMResponse(
-                tool_calls=[ToolCall(id="c1", name="finish", arguments={"summary": "All set"})],
-            )
-        ]
-    )
+    args = parser.parse_args(["run", "-w", str(workspace), "--db", str(db_path)])
+    llm = ScriptedMockLLMClient([LLMResponse(content="All set")])
     assert (
         _cmd_run(
             args,
             out=io.StringIO(),
             err=io.StringIO(),
+            in_stream=io.StringIO("Done\n"),
             llm_client=llm,
             sandbox=InMemoryFakeSandbox(),
             env_file=env_path,
@@ -909,7 +812,6 @@ def test_cmd_run_compaction_logs_and_counts_tokens(tmp_path: Path) -> None:
     args = parser.parse_args(
         [
             "run",
-            "Inspect",
             "-w",
             str(workspace),
             "-m",
@@ -944,7 +846,7 @@ def test_cmd_run_compaction_logs_and_counts_tokens(tmp_path: Path) -> None:
                 latency_ms=400.0,
             ),
             LLMResponse(
-                tool_calls=[ToolCall(id="c4", name="finish", arguments={"summary": "Done"})],
+                content="Done",
                 usage=TokenUsage(prompt_tokens=150, completion_tokens=10),
             ),
         ]
@@ -955,6 +857,7 @@ def test_cmd_run_compaction_logs_and_counts_tokens(tmp_path: Path) -> None:
             args,
             out=out,
             err=io.StringIO(),
+            in_stream=io.StringIO("Inspect\n"),
             llm_client=llm,
             sandbox=InMemoryFakeSandbox(),
         )
@@ -972,3 +875,138 @@ def test_cmd_run_compaction_logs_and_counts_tokens(tmp_path: Path) -> None:
         )
         raw_messages = store.get_messages(runs[0].run_id)
         assert any("alpha line" in (m.content or "") for m in raw_messages)
+
+
+def test_cmd_run_interactive_multi_turn_host_sync_and_commands(tmp_path: Path) -> None:
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    (workspace / "app.py").write_text("x = 1\n", encoding="utf-8")
+    (workspace / "drop.py").write_text("temp\n", encoding="utf-8")
+    db_path = tmp_path / "traces.db"
+
+    parser = build_parser()
+    args = parser.parse_args(
+        [
+            "run",
+            "-w",
+            str(workspace),
+            "-m",
+            "mock-model",
+            "--db",
+            str(db_path),
+            "--max-steps",
+            "2",
+        ]
+    )
+
+    class _HostSyncInput(io.StringIO):
+        def __init__(self, lines: list[str]) -> None:
+            super().__init__("".join(f"{line}\n" for line in lines))
+            self._read_count = 0
+
+        def readline(self, size: int | None = -1) -> str:
+            self._read_count += 1
+            if self._read_count == 4:
+                (workspace / "app.py").write_text("x = 99\n", encoding="utf-8")
+                (workspace / "drop.py").unlink()
+            return super().readline(-1 if size is None else size)
+
+    in_stream = _HostSyncInput(
+        [
+            "/compact",
+            "Check app.py",
+            "interrupt me",
+            "Verify my host edit",
+            "/status",
+            "/compact",
+            "/bogus",
+            "/exit",
+        ]
+    )
+    out = io.StringIO()
+    err = io.StringIO()
+
+    class _InterruptingMockLLM(ScriptedMockLLMClient):
+        def complete(
+            self,
+            messages: list[object],
+            tools: list[object] | None = None,
+            *,
+            model: str | None = None,
+            temperature: float = 0.0,
+            max_completion_tokens: int | None = None,
+            parallel_tool_calls: bool | None = None,
+        ) -> LLMResponse:
+            if len(self.calls) == 2:
+                self.calls.append(None)  # type: ignore[arg-type]
+                raise KeyboardInterrupt()
+            return super().complete(
+                messages,  # type: ignore[arg-type]
+                tools,  # type: ignore[arg-type]
+                model=model,
+                temperature=temperature,
+                max_completion_tokens=max_completion_tokens,
+                parallel_tool_calls=parallel_tool_calls,
+            )
+
+    llm = _InterruptingMockLLM(
+        [
+            LLMResponse(
+                tool_calls=[ToolCall(id="c0", name="read_file", arguments={"path": "app.py"})],
+                usage=TokenUsage(prompt_tokens=20, completion_tokens=5),
+            ),
+            LLMResponse(
+                content="app.py currently sets x = 1.",
+                usage=TokenUsage(prompt_tokens=30, completion_tokens=8),
+            ),
+            LLMResponse(
+                tool_calls=[ToolCall(id="c1", name="read_file", arguments={"path": "app.py"})],
+                usage=TokenUsage(prompt_tokens=40, completion_tokens=5),
+            ),
+            LLMResponse(
+                content="Confirmed x = 99 and drop.py is gone.",
+                usage=TokenUsage(prompt_tokens=50, completion_tokens=9),
+            ),
+            LLMResponse(
+                content="Earlier checks completed.",
+                usage=TokenUsage(prompt_tokens=15, completion_tokens=5),
+                latency_ms=100.0,
+            ),
+        ]
+    )
+    sandbox = InMemoryFakeSandbox()
+    assert (
+        _cmd_run(
+            args,
+            out=out,
+            err=err,
+            in_stream=in_stream,
+            llm_client=llm,
+            sandbox=sandbox,
+        )
+        == 0
+    )
+    out_text = out.getvalue()
+    assert "Coding Agent Harness" in out_text
+    assert "Nothing old enough to compact." in out_text
+    assert "app.py currently sets x = 1." in out_text
+    assert "nudged" not in out_text
+    assert "[interrupted — session still active]" in out_text
+    assert "[host -> sandbox] +0 ~1 -1" in out_text
+    assert "Confirmed x = 99 and drop.py is gone." in out_text
+    assert "Steps: 4" in out_text
+    assert "[compact] summarized" in out_text
+    assert "Unknown command: /bogus" in out_text
+    assert "Please invoke a tool" not in str(llm.calls[1].messages)
+    assert any(
+        (m.content or "") == "[interrupted by user]" for m in llm.calls[3].messages
+    )
+    assert "1: x = 99" in (llm.calls[4].messages[-1].content or "")
+    assert "drop.py" not in sandbox._files
+
+    with TraceStore(db_path) as store:
+        runs = store.list_runs()
+        assert len(runs) == 1
+        assert runs[0].status == RunStatus.COMPLETED
+        steps = store.get_steps(runs[0].run_id)
+        assert [s.step_index for s in steps] == [0, 1, 2, 3]

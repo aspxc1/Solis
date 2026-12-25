@@ -37,6 +37,9 @@ class CircuitBreaker:
     def elapsed_s(self) -> float:
         return max(0.0, self._clock() - self._started_at)
 
+    def reset_turn_counters(self) -> None:
+        self._consecutive_tool_errors = 0
+
     def _check_shared_caps(self) -> BreakerVerdict:
         if self.config.max_wall_time_s is not None:
             elapsed = self.elapsed_s

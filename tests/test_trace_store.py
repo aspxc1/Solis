@@ -289,7 +289,7 @@ def test_agent_loop_on_turn_persists_live_into_trace_store(tmp_path: Path) -> No
                 usage=TokenUsage(prompt_tokens=15, completion_tokens=5),
             ),
             LLMResponse(
-                tool_calls=[ToolCall(id="c2", name="finish", arguments={"summary": "All good"})],
+                content="All good",
                 usage=TokenUsage(prompt_tokens=25, completion_tokens=7),
             ),
         ]

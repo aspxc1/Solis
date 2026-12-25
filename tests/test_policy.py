@@ -120,9 +120,7 @@ def test_agent_loop_policy_denies_without_executing_and_allows_recovery() -> Non
                     ToolCall(id="c0", name="run_command", arguments={"command": "echo nope"})
                 ]
             ),
-            LLMResponse(
-                tool_calls=[ToolCall(id="c1", name="finish", arguments={"summary": "Adapted"})]
-            ),
+            LLMResponse(content="Adapted"),
         ]
     )
     with InMemoryFakeSandbox(
@@ -139,7 +137,7 @@ def test_agent_loop_policy_denies_without_executing_and_allows_recovery() -> Non
     assert res.status == RunStatus.COMPLETED
     assert res.turns[0].tool_results[0].is_error is True
     assert res.turns[0].tool_results[0].error_type == "policy_denied"
-    assert hook_calls == ["finish"]
+    assert hook_calls == []
 
     llm_repeat = ScriptedMockLLMClient(
         [

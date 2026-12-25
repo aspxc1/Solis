@@ -38,7 +38,6 @@ def test_default_registry_definitions_and_duplicate_rejection() -> None:
         "list_files",
         "search_files",
         "run_command",
-        "finish",
     ]
     assert all(isinstance(d.parameters, dict) and bool(d.parameters) for d in defs)
 
@@ -129,9 +128,7 @@ def test_agent_loop_happy_path_and_token_accounting() -> None:
                 usage=TokenUsage(prompt_tokens=40, completion_tokens=8, cached_prompt_tokens=8),
             ),
             LLMResponse(
-                tool_calls=[
-                    ToolCall(id="t5", name="finish", arguments={"summary": "Fixed bug"})
-                ],
+                content="Fixed bug",
                 usage=TokenUsage(prompt_tokens=50, completion_tokens=9, cached_prompt_tokens=10),
             ),
         ]
@@ -159,33 +156,6 @@ def test_agent_loop_happy_path_and_token_accounting() -> None:
         assert result.total_cached_prompt_tokens == 30
 
 
-def test_agent_loop_nudges_on_text_only_until_finish() -> None:
-    llm = ScriptedMockLLMClient(
-        responses=[
-            LLMResponse(content="I am done"),
-            LLMResponse(
-                tool_calls=[
-                    ToolCall(
-                        id="t1",
-                        name="finish",
-                        arguments={"summary": "Actually finished"},
-                    )
-                ]
-            ),
-        ]
-    )
-    with InMemoryFakeSandbox() as sb:
-        result = AgentLoop(llm=llm, sandbox=sb).run(system_prompt="sys", user_prompt="go")
-
-    assert result.status == RunStatus.COMPLETED
-    assert result.final_summary == "Actually finished"
-    assert len(result.turns) == 2
-    assert any(
-        msg.role == MessageRole.USER and msg.content is not None and "finish" in msg.content.lower()
-        for msg in result.messages[2:]
-    )
-
-
 def test_agent_loop_single_tool_per_turn_marks_extra_calls_not_executed() -> None:
     llm = ScriptedMockLLMClient(
         responses=[
@@ -195,9 +165,7 @@ def test_agent_loop_single_tool_per_turn_marks_extra_calls_not_executed() -> Non
                     ToolCall(id="c2", name="read_file", arguments={"path": "a.py"}),
                 ]
             ),
-            LLMResponse(
-                tool_calls=[ToolCall(id="c3", name="finish", arguments={"summary": "Done"})]
-            ),
+            LLMResponse(content="Done"),
         ]
     )
     with InMemoryFakeSandbox(initial_files={"a.py": b"x = 1\n"}) as sb:
@@ -214,7 +182,7 @@ def test_agent_loop_single_tool_per_turn_marks_extra_calls_not_executed() -> Non
     assert "not executed" in turn1_results[1].output.lower()
 
     tool_ids = {m.tool_call_id for m in result.messages if m.role == MessageRole.TOOL}
-    assert {"c1", "c2", "c3"}.issubset(tool_ids)
+    assert {"c1", "c2"}.issubset(tool_ids)
 
 
 def test_agent_loop_handles_malformed_tool_json_and_output_truncation() -> None:
@@ -225,9 +193,7 @@ def test_agent_loop_handles_malformed_tool_json_and_output_truncation() -> None:
             LLMResponse(
                 tool_calls=[ToolCall(id="t1", name="read_file", arguments={"path": "big.txt"})]
             ),
-            LLMResponse(
-                tool_calls=[ToolCall(id="t2", name="finish", arguments={"summary": "Recovered"})]
-            ),
+            LLMResponse(content="Recovered"),
         ]
     )
     cfg = AgentLoopConfig(max_tool_output_chars=80)
@@ -267,9 +233,7 @@ def test_agent_loop_post_tool_hook_and_max_steps_breaker() -> None:
                     )
                 ]
             ),
-            LLMResponse(
-                tool_calls=[ToolCall(id="t2", name="finish", arguments={"summary": "ok"})]
-            ),
+            LLMResponse(content="ok"),
         ]
     )
     with InMemoryFakeSandbox() as sb:
@@ -419,13 +383,11 @@ def test_make_post_edit_check_hook(
 def test_agent_loop_on_turn_callback_receives_delta_messages() -> None:
     llm = ScriptedMockLLMClient(
         responses=[
-            LLMResponse(content="Thinking out loud"),
+            LLMResponse(raw_tool_call_errors=["bad json"]),
             LLMResponse(
                 tool_calls=[ToolCall(id="c1", name="list_files", arguments={"path": "."})]
             ),
-            LLMResponse(
-                tool_calls=[ToolCall(id="c2", name="finish", arguments={"summary": "Done"})]
-            ),
+            LLMResponse(content="Done"),
         ]
     )
     recorded: list[LoopTurn] = []
@@ -446,10 +408,7 @@ def test_agent_loop_on_turn_callback_receives_delta_messages() -> None:
         MessageRole.ASSISTANT,
         MessageRole.TOOL,
     ]
-    assert [m.role for m in recorded[2].delta_messages] == [
-        MessageRole.ASSISTANT,
-        MessageRole.TOOL,
-    ]
+    assert [m.role for m in recorded[2].delta_messages] == [MessageRole.ASSISTANT]
     reconstructed = list(result.messages[:2])
     for turn in recorded:
         reconstructed.extend(turn.delta_messages)

@@ -165,7 +165,7 @@ def test_agent_loop_proactive_two_stage_compaction_and_token_accounting() -> Non
                 latency_ms=250.0,
             ),
             LLMResponse(
-                tool_calls=[ToolCall(id="c4", name="finish", arguments={"summary": "Done"})],
+                content="Done",
                 usage=TokenUsage(prompt_tokens=150, completion_tokens=10),
             ),
         ]
@@ -217,9 +217,7 @@ def test_agent_loop_reactive_overflow_escalates_and_stops_on_unshrinkable() -> N
             ContextOverflowError("overflow 1"),
             ContextOverflowError("overflow 2 after clear"),
             LLMResponse(content="Read big.txt and small.txt."),
-            LLMResponse(
-                tool_calls=[ToolCall(id="c3", name="finish", arguments={"summary": "Recovered"})]
-            ),
+            LLMResponse(content="Recovered"),
         ]
     )
     with InMemoryFakeSandbox(

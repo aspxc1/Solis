@@ -82,6 +82,12 @@ def test_fake_sandbox_file_lifecycle() -> None:
         with pytest.raises(FileNotFoundError):
             sb.read_file("missing.py")
 
+        sb.delete_file("tests/test_app.py")
+        assert sb.list_files(".") == ["src/app.py"]
+        sb.delete_file("tests/test_app.py")
+        with pytest.raises(UnsafePathError):
+            sb.delete_file("../escape.py")
+
 
 def test_fake_sandbox_rejects_unsafe_paths() -> None:
     bad_path = "../escape.py"
@@ -147,6 +153,10 @@ def test_docker_sandbox_lifecycle_and_uid1000_editability() -> None:
             assert sb.list_files(".") == ["src/app.py"]
             exported = sb.export_files()
             assert exported == {"src/app.py": b"x = 10\ny = 20\nz = 30\n"}
+
+            sb.delete_file("src/app.py")
+            assert sb.list_files(".") == []
+            sb.delete_file("src/app.py")
 
         assert (
             docker_client.containers.list(

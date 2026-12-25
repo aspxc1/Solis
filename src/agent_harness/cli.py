@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import argparse
-import difflib
 import json
 import os
 import subprocess
@@ -32,10 +31,12 @@ from agent_harness.runtime.paths import (
     normalize_workspace_path,
     validate_writable_workspace_path,
 )
+from agent_harness.runtime.policy import ToolPolicy, make_cli_approver
 from agent_harness.runtime.sandbox import DockerSandbox, SandboxProtocol, prune_orphans
 from agent_harness.runtime.trace_store import TraceStore
 from agent_harness.types import (
     BreakerConfig,
+    BreakerReason,
     ChatMessage,
     MessageRole,
     RunRecord,
@@ -54,7 +55,7 @@ DEFAULT_BASE_URL_ENV = "OPENAI_BASE_URL"
 DEFAULT_SYSTEM_PROMPT = (
     "You are a coding agent working inside an isolated sandbox workspace. "
     "Inspect files, make targeted edits, verify your changes with run_command, "
-    "and call finish when the task is complete."
+    "and reply concisely in plain text when ready for the user's next message."
 )
 DEFAULT_POST_EDIT_CHECKS: dict[str, list[str]] = {
     ".py": [
@@ -89,18 +90,6 @@ class SyncSummary:
         return len(self.added) + len(self.modified) + len(self.deleted)
 
 
-def _is_binary(data: bytes | None) -> bool:
-    if data is None:
-        return False
-    if b"\x00" in data:
-        return True
-    try:
-        data.decode("utf-8")
-    except UnicodeDecodeError:
-        return True
-    return False
-
-
 def _filter_cache_files(files: dict[str, bytes]) -> dict[str, bytes]:
     filtered: dict[str, bytes] = {}
     for path, data in files.items():
@@ -108,33 +97,6 @@ def _filter_cache_files(files: dict[str, bytes]) -> dict[str, bytes]:
             continue
         filtered[path] = data
     return filtered
-
-
-def build_unified_diff(before: dict[str, bytes], after: dict[str, bytes]) -> str:
-    diff_chunks: list[str] = []
-    for path in sorted(set(before) | set(after)):
-        old_bytes = before.get(path)
-        new_bytes = after.get(path)
-        if old_bytes == new_bytes:
-            continue
-        if _is_binary(old_bytes) or _is_binary(new_bytes):
-            diff_chunks.append(f"Binary files a/{path} and b/{path} differ\n")
-            continue
-        old_lines = old_bytes.decode("utf-8").splitlines(keepends=True) if old_bytes else []
-        new_lines = new_bytes.decode("utf-8").splitlines(keepends=True) if new_bytes else []
-        chunks = list(
-            difflib.unified_diff(
-                old_lines,
-                new_lines,
-                fromfile=f"a/{path}",
-                tofile=f"b/{path}",
-            )
-        )
-        if chunks:
-            diff_chunks.extend(chunks)
-            if not chunks[-1].endswith("\n"):
-                diff_chunks.append("\n")
-    return "".join(diff_chunks)
 
 
 def load_dotenv(env_path: Path) -> None:
@@ -352,15 +314,14 @@ class _LiveHostSyncer:
         workspace: Path,
         before_files: dict[str, bytes],
         *,
-        patch_only: bool,
         check_hook: PostToolHook | None,
     ) -> None:
         self.workspace = workspace
         self.before_files = before_files
         self.synced_files: dict[str, bytes] = dict(before_files)
-        self.patch_only = patch_only
         self.check_hook = check_hook
         self.notes: dict[str, str] = {}
+        self.has_blocked_sync = False
 
     def post_tool_hook(
         self,
@@ -369,7 +330,7 @@ class _LiveHostSyncer:
         sb: SandboxProtocol,
     ) -> ToolResult:
         updated = self.check_hook(call, result, sb) if self.check_hook is not None else result
-        if self.patch_only or updated.is_error:
+        if updated.is_error:
             return updated
         if call.name in _LIVE_SYNC_SINGLE_FILE_TOOLS:
             raw_path = call.arguments.get("path")
@@ -379,6 +340,7 @@ class _LiveHostSyncer:
                 data = sb.read_bytes(raw_path)
                 delta = sync_single_file(self.workspace, self.synced_files, raw_path, data)
             except UnsafePathError as exc:
+                self.has_blocked_sync = True
                 self.notes[call.id] = "sync blocked"
                 hint = (
                     f"[host sync blocked: {exc} — remove or avoid the unsafe path "
@@ -393,6 +355,7 @@ class _LiveHostSyncer:
             try:
                 delta = sync_workspace_files(self.workspace, self.synced_files, current_after)
             except UnsafePathError as exc:
+                self.has_blocked_sync = True
                 self.notes[call.id] = "sync blocked"
                 hint = (
                     f"[host sync blocked: {exc} — remove or undo the unsafe file "
@@ -400,16 +363,33 @@ class _LiveHostSyncer:
                 )
                 return updated.model_copy(update={"output": f"{updated.output}\n{hint}"})
             self.synced_files = current_after
+            self.has_blocked_sync = False
             if delta.changed_count > 0:
                 self.notes[call.id] = (
                     f"synced +{len(delta.added)} ~{len(delta.modified)} -{len(delta.deleted)}"
                 )
         return updated
 
-    def finalize(self, after_files: dict[str, bytes]) -> None:
-        if not self.patch_only and self.synced_files != after_files:
-            sync_workspace_files(self.workspace, self.synced_files, after_files)
-            self.synced_files = after_files
+    def finalize(self, sandbox: SandboxProtocol) -> None:
+        if not self.has_blocked_sync:
+            return
+        after_files = _filter_cache_files(sandbox.export_files())
+        sync_workspace_files(self.workspace, self.synced_files, after_files)
+        self.synced_files = after_files
+        self.has_blocked_sync = False
+
+    def pull_host_changes(self, sandbox: SandboxProtocol) -> SyncSummary:
+        current_host = collect_workspace_files(self.workspace)
+        delta = _compute_sync_summary(self.synced_files, current_host)
+        to_push: dict[str, bytes] = {}
+        for path in delta.added + delta.modified:
+            to_push[path] = current_host[path]
+        if to_push:
+            sandbox.seed_files(to_push)
+        for path in delta.deleted:
+            sandbox.delete_file(path)
+        self.synced_files = current_host
+        return delta
 
     def net_summary(self) -> SyncSummary:
         return _compute_sync_summary(self.before_files, self.synced_files)
@@ -429,8 +409,6 @@ def _format_tool_target(call: ToolCall) -> str:
         if len(cmd) > 60:
             cmd = f"{cmd[:60]}..."
         return json.dumps(cmd)
-    if call.name == "finish":
-        return ""
     return _format_preview(json.dumps(call.arguments, sort_keys=True))
 
 
@@ -444,12 +422,9 @@ def _write_turn_progress(
     elapsed = f"{turn.response.latency_ms / 1000.0:.1f}s"
     usage = turn.response.usage
     if not turn.tool_calls:
-        status = (
-            "ERR: malformed tool call"
-            if turn.response.raw_tool_call_errors
-            else "(text only — nudged)"
-        )
-        out.write(f"[{turn.step_index}] {status} ({elapsed})\n")
+        if not turn.response.raw_tool_call_errors:
+            return
+        out.write(f"[{turn.step_index}] ERR: malformed tool call ({elapsed})\n")
         if verbose:
             if usage is not None:
                 out.write(f"    tokens: {usage.prompt_tokens}+{usage.completion_tokens}\n")
@@ -474,11 +449,27 @@ def _write_turn_progress(
     out.flush()
 
 
+def _write_compaction_event(event: CompactionEvent, *, out: TextIO) -> None:
+    if event.stage == "tool_clear":
+        out.write(
+            f"[compact] cleared {event.affected_messages} old tool output(s) "
+            f"(-{event.chars_saved} chars)\n"
+        )
+    else:
+        elapsed = f"{event.latency_ms / 1000.0:.1f}s"
+        out.write(
+            f"[compact] summarized {event.affected_messages} older message(s) "
+            f"(-{event.chars_saved} chars, {elapsed})\n"
+        )
+    out.flush()
+
+
 def _cmd_run(
     args: argparse.Namespace,
     *,
     out: TextIO,
     err: TextIO,
+    in_stream: TextIO | None = None,
     llm_client: LLMClient | None = None,
     sandbox: SandboxProtocol | None = None,
     env_file: Path | None = None,
@@ -513,8 +504,14 @@ def _cmd_run(
     syncer = _LiveHostSyncer(
         args.workspace,
         before_files,
-        patch_only=args.patch_only,
         check_hook=check_hook,
+    )
+    stream_in = in_stream if in_stream is not None else sys.stdin
+    policy = ToolPolicy()
+    approver = make_cli_approver(
+        in_stream=stream_in,
+        out_stream=out,
+        format_target=_format_tool_target,
     )
 
     breaker = CircuitBreaker(
@@ -530,10 +527,9 @@ def _cmd_run(
         sandbox if sandbox is not None else DockerSandbox(run_id=run_id)
     )
     system_prompt = DEFAULT_SYSTEM_PROMPT
-    initial_messages = [
-        ChatMessage(role=MessageRole.SYSTEM, content=system_prompt),
-        ChatMessage(role=MessageRole.USER, content=args.prompt),
-    ]
+    initial_messages = [ChatMessage(role=MessageRole.SYSTEM, content=system_prompt)]
+    had_error = False
+    last_breaker_reason: BreakerReason | None = None
 
     with TraceStore(args.db) as store:
         try:
@@ -581,18 +577,7 @@ def _cmd_run(
                     delta = event.prompt_tokens + event.completion_tokens
                     if delta > 0:
                         store.add_run_tokens(run_id, delta)
-                    if event.stage == "tool_clear":
-                        out.write(
-                            f"[compact] cleared {event.affected_messages} old tool output(s) "
-                            f"(-{event.chars_saved} chars)\n"
-                        )
-                    else:
-                        elapsed = f"{event.latency_ms / 1000.0:.1f}s"
-                        out.write(
-                            f"[compact] summarized {event.affected_messages} older message(s) "
-                            f"(-{event.chars_saved} chars, {elapsed})\n"
-                        )
-                    out.flush()
+                    _write_compaction_event(event, out=out)
 
                 loop = AgentLoop(
                     llm=active_llm,
@@ -605,42 +590,115 @@ def _cmd_run(
                     breaker=breaker,
                     on_turn=on_turn,
                     on_compaction=on_compaction,
+                    policy=policy,
+                    approve_tool=approver,
                 )
+                session = loop.start_session(system_prompt=system_prompt)
 
-                try:
-                    result = loop.run(system_prompt=system_prompt, user_prompt=args.prompt)
-                    after_files = _filter_cache_files(active_sandbox.export_files())
-                    final_diff = build_unified_diff(before_files, after_files)
-                    store.finish_run(
-                        run_id,
-                        status=result.status,
-                        breaker_reason=result.breaker_reason,
-                        final_diff=final_diff,
-                    )
-                except Exception as exc:
-                    best_effort_diff = ""
+                out.write("Coding Agent Harness\n")
+                out.write(f"Run: {run_id} | Model: {model} | Workspace: {args.workspace}\n")
+                out.write("Commands: /compact, /status, /exit\n")
+                out.flush()
+
+                while True:
+                    out.write("\n> ")
+                    out.flush()
                     try:
-                        best_effort_diff = build_unified_diff(
-                            before_files,
-                            _filter_cache_files(active_sandbox.export_files()),
-                        )
-                    except Exception:
-                        best_effort_diff = ""
-                    store.finish_run(
-                        run_id,
-                        status=RunStatus.FAILED,
-                        final_diff=best_effort_diff,
-                    )
-                    err.write(f"Run {run_id} failed: {exc}\n")
-                    partial_sync = syncer.net_summary()
-                    if not args.patch_only and partial_sync.changed_count > 0:
+                        raw = stream_in.readline()
+                    except KeyboardInterrupt:
+                        out.write("\n")
+                        break
+                    if not raw:
+                        break
+                    user_text = raw.strip()
+                    if not user_text:
+                        continue
+                    if user_text in {"/exit", "/quit"}:
+                        break
+                    if user_text == "/status":
+                        net = syncer.net_summary()
                         out.write(
-                            f"Synced: +{len(partial_sync.added)} "
-                            f"~{len(partial_sync.modified)} -{len(partial_sync.deleted)} "
-                            "(partial edits already on host — run "
-                            f"'harness show {run_id} --diff' to inspect)\n"
+                            f"Run: {run_id} | Model: {model} | Workspace: {args.workspace}\n"
+                        )
+                        out.write(
+                            f"Steps: {session.step_index} | Tokens: {session.total_tokens} "
+                            f"(last prompt: {session.last_prompt_tokens}) | "
+                            f"Compactions: {len(session.compactions)}\n"
+                        )
+                        out.write(
+                            f"Synced: +{len(net.added)} ~{len(net.modified)} -{len(net.deleted)}\n"
                         )
                         out.flush()
+                        continue
+                    if user_text == "/compact":
+                        if session.compact_now() is None:
+                            out.write("Nothing old enough to compact.\n")
+                            out.flush()
+                        continue
+                    if user_text.startswith("/"):
+                        out.write(
+                            f"Unknown command: {user_text}. "
+                            "Available: /compact, /status, /exit\n"
+                        )
+                        out.flush()
+                        continue
+
+                    host_delta = syncer.pull_host_changes(active_sandbox)
+                    if host_delta.changed_count > 0:
+                        out.write(
+                            f"[host -> sandbox] +{len(host_delta.added)} "
+                            f"~{len(host_delta.modified)} -{len(host_delta.deleted)}\n"
+                        )
+                        out.flush()
+
+                    store.append_messages(
+                        run_id,
+                        [ChatMessage(role=MessageRole.USER, content=user_text)],
+                    )
+                    try:
+                        turn_res = session.send(user_text)
+                    except KeyboardInterrupt:
+                        out.write("\n[interrupted — session still active]\n")
+                        out.flush()
+                        continue
+                    except Exception as exc:
+                        had_error = True
+                        err.write(f"Error: {exc}\n")
+                        err.flush()
+                        continue
+
+                    if turn_res.breaker_reason is not None:
+                        last_breaker_reason = turn_res.breaker_reason
+                        out.write(f"[stopped: {turn_res.breaker_reason.value}]\n")
+                    else:
+                        had_error = False
+                        last_breaker_reason = None
+                        if turn_res.final_summary:
+                            out.write(f"{turn_res.final_summary}\n")
+                    out.flush()
+
+                if had_error:
+                    run_status = RunStatus.FAILED
+                elif last_breaker_reason is not None:
+                    run_status = RunStatus.BREAKER_TRIPPED
+                else:
+                    run_status = RunStatus.COMPLETED
+                store.finish_run(
+                    run_id,
+                    status=run_status,
+                    breaker_reason=(
+                        last_breaker_reason
+                        if run_status == RunStatus.BREAKER_TRIPPED
+                        else None
+                    ),
+                )
+                try:
+                    syncer.finalize(active_sandbox)
+                except UnsafePathError as exc:
+                    err.write(
+                        f"Host sync blocked: {exc}. "
+                        f"Run 'harness show {run_id}' to inspect steps.\n"
+                    )
                     return 1
         except DockerException as exc:
             err.write(
@@ -648,27 +706,12 @@ def _cmd_run(
             )
             return 1
 
-    try:
-        syncer.finalize(after_files)
-    except UnsafePathError as exc:
-        err.write(
-            f"Host sync blocked: {exc}. "
-            f"Run 'harness show {run_id} --diff' to inspect changes.\n"
-        )
-        return 1
-
     net_sync = syncer.net_summary()
-    total_tokens = result.total_prompt_tokens + result.total_completion_tokens
-    out.write(f"Run: {run_id}\n")
-    out.write(f"Status: {result.status.value}\n")
-    if result.breaker_reason is not None:
-        out.write(f"Breaker: {result.breaker_reason.value}\n")
-    out.write(f"Steps: {len(result.turns)}\n")
-    out.write(f"Tokens: {total_tokens}\n")
-    if result.final_summary is not None:
-        out.write(f"Summary: {result.final_summary}\n")
-    if not args.patch_only and net_sync.changed_count > 0:
-        if result.status == RunStatus.COMPLETED:
+    out.write(
+        f"Run: {run_id} | Steps: {session.step_index} | Tokens: {session.total_tokens}\n"
+    )
+    if net_sync.changed_count > 0:
+        if run_status == RunStatus.COMPLETED:
             out.write(
                 f"Synced: +{len(net_sync.added)} "
                 f"~{len(net_sync.modified)} -{len(net_sync.deleted)}\n"
@@ -678,12 +721,11 @@ def _cmd_run(
                 f"Synced: +{len(net_sync.added)} "
                 f"~{len(net_sync.modified)} -{len(net_sync.deleted)} "
                 "(partial edits already on host — run "
-                f"'harness show {run_id} --diff' to inspect)\n"
+                f"'git diff' or 'harness show {run_id}' to inspect)\n"
             )
-    elif args.patch_only and _compute_sync_summary(before_files, after_files).changed_count > 0:
-        out.write(f"Patch only: run 'harness show {run_id} --diff' to view changes.\n")
 
-    return 0 if result.status == RunStatus.COMPLETED else 1
+    out.flush()
+    return 0 if run_status == RunStatus.COMPLETED else 1
 
 
 def _format_preview(text: str) -> str:
@@ -751,15 +793,6 @@ def _cmd_show(args: argparse.Namespace, *, out: TextIO, err: TextIO) -> int:
                 out.write(f"    result {tag} {result.tool_name}: {preview}\n")
             if step.error_text is not None:
                 out.write(f"    error: {step.error_text}\n")
-
-    if args.diff:
-        if run.final_diff:
-            out.write("\nDiff:\n")
-            out.write(run.final_diff)
-            if not run.final_diff.endswith("\n"):
-                out.write("\n")
-        else:
-            out.write("\nDiff: (empty)\n")
     return 0
 
 
@@ -780,8 +813,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
 
-    run_parser = subparsers.add_parser("run", help="Run the coding agent against a workspace.")
-    run_parser.add_argument("prompt", type=str, help="Task prompt for the agent.")
+    run_parser = subparsers.add_parser(
+        "run",
+        help="Start an interactive coding-agent session against a workspace.",
+    )
     run_parser.add_argument(
         "-w",
         "--workspace",
@@ -830,11 +865,6 @@ def build_parser() -> argparse.ArgumentParser:
         help="Disable built-in post-edit syntax checks.",
     )
     run_parser.add_argument(
-        "--patch-only",
-        action="store_true",
-        help="Save final diff without syncing edits back to the host workspace.",
-    )
-    run_parser.add_argument(
         "-v",
         "--verbose",
         action="store_true",
@@ -848,11 +878,6 @@ def build_parser() -> argparse.ArgumentParser:
     show_parser = subparsers.add_parser("show", help="Show details for a single run.")
     show_parser.add_argument("run_id", type=str)
     show_parser.add_argument("--db", type=Path, default=DEFAULT_DB_PATH)
-    show_parser.add_argument(
-        "--diff",
-        action="store_true",
-        help="Include the final unified diff.",
-    )
 
     prune_parser = subparsers.add_parser(
         "prune",
@@ -868,13 +893,20 @@ def main(
     *,
     out: TextIO | None = None,
     err: TextIO | None = None,
+    in_stream: TextIO | None = None,
 ) -> int:
     stdout = out if out is not None else sys.stdout
     stderr = err if err is not None else sys.stderr
     args = build_parser().parse_args(list(argv) if argv is not None else None)
 
     if args.command == "run":
-        return _cmd_run(args, out=stdout, err=stderr, env_file=DEFAULT_ENV_FILE)
+        return _cmd_run(
+            args,
+            out=stdout,
+            err=stderr,
+            in_stream=in_stream,
+            env_file=DEFAULT_ENV_FILE,
+        )
     if args.command == "list":
         return _cmd_list(args, out=stdout)
     if args.command == "show":

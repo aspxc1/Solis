@@ -94,6 +94,23 @@ with open(cur, "wb") as f:
     f.write(base64.b64decode(payload))
 """
 
+_DELETE_FILE_SCRIPT = """
+import os, sys
+root, rel = sys.argv[1], sys.argv[2]
+if os.path.islink(root):
+    sys.exit(10)
+cur = root
+for part in rel.split("/"):
+    cur = os.path.join(cur, part)
+    if os.path.islink(cur):
+        sys.exit(10)
+if not os.path.exists(cur):
+    sys.exit(0)
+if os.path.isdir(cur):
+    sys.exit(12)
+os.unlink(cur)
+"""
+
 _LIST_FILES_SCRIPT = """
 import json, os, sys
 root, rel = sys.argv[1], sys.argv[2]
@@ -266,6 +283,8 @@ class SandboxProtocol(Protocol):
 
     def write_file(self, path: str, content: str) -> None: ...
 
+    def delete_file(self, path: str) -> None: ...
+
     def list_files(self, path: str = ".") -> list[str]: ...
 
     def search_files(
@@ -358,6 +377,11 @@ class InMemoryFakeSandbox:
         self._require_started()
         norm = normalize_workspace_path(path)
         self._files[norm] = content.encode("utf-8")
+
+    def delete_file(self, path: str) -> None:
+        self._require_started()
+        norm = normalize_workspace_path(path)
+        self._files.pop(norm, None)
 
     def list_files(self, path: str = ".") -> list[str]:
         self._require_started()
@@ -665,6 +689,22 @@ class DockerSandbox:
             raise IsADirectoryError(norm)
         if res.exit_code != 0:
             raise SandboxError(f"write_file({norm!r}) failed ({res.exit_code}): {res.stderr}")
+
+    def delete_file(self, path: str) -> None:
+        self._require_started()
+        norm = normalize_workspace_path(path)
+        res = self._exec_raw(
+            ["python", "-c", _DELETE_FILE_SCRIPT, WORKSPACE_DIR, norm],
+            timeout_s=self.config.default_timeout_s,
+            max_output_bytes=None,
+            check_oom=False,
+        )
+        if res.exit_code == _EXIT_SYMLINK:
+            raise UnsafePathError(f"Symlink rejected while deleting {norm!r}")
+        if res.exit_code == _EXIT_WRONG_TYPE:
+            raise IsADirectoryError(norm)
+        if res.exit_code != 0:
+            raise SandboxError(f"delete_file({norm!r}) failed ({res.exit_code}): {res.stderr}")
 
     def list_files(self, path: str = ".") -> list[str]:
         self._require_started()
