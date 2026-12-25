@@ -1,0 +1,326 @@
+from __future__ import annotations
+
+import os
+from collections.abc import Callable
+from pathlib import Path
+from typing import Literal, TextIO
+
+from rich import box
+from rich.console import Console, Group
+from rich.markdown import Markdown
+from rich.panel import Panel
+from rich.rule import Rule
+from rich.table import Table
+from rich.text import Text
+
+from solis.runtime.agent_loop import LoopTurn
+from solis.runtime.compaction import CompactionEvent
+from solis.types import ToolCall
+
+SOLAR_GRADIENT: tuple[str, ...] = (
+    "#FFD166",
+    "#F9BC60",
+    "#F4A261",
+    "#EE8959",
+    "#E76F51",
+    "#C85A3A",
+)
+_HORIZON_COLORS: dict[int, str] = {
+    4: "#C88A4B",
+    5: "#9E6B3B",
+}
+_SUN_LINES: tuple[str, ...] = (
+    "          │        ",
+    "      ╲  ▄█▄  ╱    ",
+    "    ─  ▄█████▄  ─  ",
+    "   ─── ███████ ─── ",
+    "  ═════════════════",
+    "    ─── ═════ ───  ",
+)
+_WORDMARK_LINES: tuple[str, ...] = (
+    "███████╗ ██████╗ ██╗     ██╗███████╗",
+    "██╔════╝██╔═══██╗██║     ██║██╔════╝",
+    "███████╗██║   ██║██║     ██║███████╗",
+    "╚════██║██║   ██║██║     ██║╚════██║",
+    "███████║╚██████╔╝███████╗██║███████║",
+    "╚══════╝ ╚═════╝ ╚══════╝╚═╝╚══════╝",
+)
+_FULL_BANNER_MIN_WIDTH = 68
+
+
+def shorten_workspace_path(workspace: Path) -> str:
+    try:
+        rel = workspace.resolve().relative_to(Path.home().resolve())
+        return f"~/{rel.as_posix()}" if str(rel) != "." else "~"
+    except (OSError, ValueError):
+        return str(workspace)
+
+
+class SessionUI:
+    def __init__(
+        self,
+        out: TextIO,
+        *,
+        force_rich: bool | None = None,
+        width: int | None = None,
+    ) -> None:
+        self._out = out
+        self._width = width
+        if force_rich is not None:
+            self.is_rich = force_rich
+        else:
+            self.is_rich = bool(out.isatty()) and not os.environ.get("NO_COLOR")
+        self._console: Console | None = (
+            Console(
+                file=out,
+                force_terminal=True if force_rich else None,
+                legacy_windows=False if force_rich else None,
+                highlight=False,
+                width=width,
+            )
+            if self.is_rich
+            else None
+        )
+
+    def render_banner(
+        self,
+        *,
+        run_id: str,
+        model: str,
+        workspace: Path,
+        checks_enabled: bool,
+        search_mode: str,
+        compact_at_tokens: int | None,
+    ) -> None:
+        if self._console is None:
+            self._out.write("Solis\n")
+            self._out.write(f"Run: {run_id} | Model: {model} | Workspace: {workspace}\n")
+            self._out.write("Commands: /compact, /status, /exit\n")
+            self._out.flush()
+            return
+
+        effective_width = (
+            self._width if self._width is not None else self._console.width
+        )
+        if effective_width >= _FULL_BANNER_MIN_WIDTH:
+            header = Text(no_wrap=True)
+            for idx, (sun_line, word_line) in enumerate(
+                zip(_SUN_LINES, _WORDMARK_LINES, strict=True)
+            ):
+                sun_style = _HORIZON_COLORS.get(idx, SOLAR_GRADIENT[idx])
+                header.append(sun_line, style=sun_style)
+                header.append("  ")
+                header.append(word_line, style=SOLAR_GRADIENT[idx])
+                if idx < len(_SUN_LINES) - 1:
+                    header.append("\n")
+        else:
+            header = Text("SOLIS", style=f"bold {SOLAR_GRADIENT[0]}")
+
+        runtime_parts = [
+            "sandbox",
+            f"checks {'on' if checks_enabled else 'off'}",
+            f"search {search_mode}",
+        ]
+        if compact_at_tokens is not None:
+            runtime_parts.append(f"compact {compact_at_tokens}")
+        runtime_text = " · ".join(runtime_parts)
+
+        meta = Table.grid(padding=(0, 2))
+        meta.add_column(style="dim", no_wrap=True)
+        meta.add_column()
+        meta.add_column(style="dim", justify="right", no_wrap=True)
+        meta.add_row("model", Text(model, style="bold"), f"run {run_id}")
+        meta.add_row("workspace", Text(shorten_workspace_path(workspace)), "")
+        meta.add_row("runtime", Text(runtime_text), "")
+
+        panel = Panel(
+            Group(header, Rule(style="dim"), meta),
+            box=box.ROUNDED,
+            border_style="dim",
+            expand=False,
+            padding=(0, 2),
+        )
+        self._console.print(panel)
+        self._console.print(
+            Text("  /compact  /status  /exit  ·  Ctrl+C cancels turn", style="dim")
+        )
+        self._out.flush()
+
+    def render_prompt(self) -> None:
+        if self._console is None:
+            self._out.write("\n> ")
+            self._out.flush()
+            return
+        self._console.print(Text("\nsolis › ", style=f"bold {SOLAR_GRADIENT[2]}"), end="")
+        self._out.flush()
+
+    def render_turn(
+        self,
+        turn: LoopTurn,
+        *,
+        verbose: bool,
+        sync_notes: dict[str, str],
+        format_target: Callable[[ToolCall], str],
+        format_preview: Callable[[str], str],
+    ) -> None:
+        elapsed = f"{turn.response.latency_ms / 1000.0:.1f}s"
+        usage = turn.response.usage
+
+        if self._console is None:
+            if not turn.tool_calls:
+                if not turn.response.raw_tool_call_errors:
+                    return
+                self._out.write(
+                    f"[{turn.step_index}] ERR: malformed tool call ({elapsed})\n"
+                )
+                if verbose:
+                    if usage is not None:
+                        self._out.write(
+                            f"    tokens: {usage.prompt_tokens}+{usage.completion_tokens}\n"
+                        )
+                    if turn.response.content:
+                        self._out.write(
+                            f"    text: {format_preview(turn.response.content)}\n"
+                        )
+            else:
+                call = turn.tool_calls[0]
+                res = turn.tool_results[0] if turn.tool_results else None
+                target = format_target(call)
+                label = f"{call.name}({target})" if target else call.name
+                outcome = "ERR" if (res is not None and res.is_error) else "OK"
+                note = sync_notes.get(call.id)
+                suffix = f", {note}" if note else ""
+                self._out.write(
+                    f"[{turn.step_index}] {label} -> {outcome}{suffix} ({elapsed})\n"
+                )
+                if verbose:
+                    if usage is not None:
+                        self._out.write(
+                            f"    tokens: {usage.prompt_tokens}+{usage.completion_tokens}\n"
+                        )
+                    if turn.response.content:
+                        self._out.write(
+                            f"    text: {format_preview(turn.response.content)}\n"
+                        )
+                    if res is not None:
+                        self._out.write(f"    output: {format_preview(res.output)}\n")
+            self._out.flush()
+            return
+
+        if not turn.tool_calls:
+            if not turn.response.raw_tool_call_errors:
+                return
+            line = Text()
+            line.append(f"[{turn.step_index}] ", style="dim")
+            line.append("ERR", style="bold red")
+            line.append(": malformed tool call ", style="dim")
+            line.append(f"({elapsed})", style="dim")
+            self._console.print(line)
+            if verbose:
+                if usage is not None:
+                    self._console.print(
+                        Text(
+                            f"    tokens: {usage.prompt_tokens}+{usage.completion_tokens}",
+                            style="dim",
+                        )
+                    )
+                if turn.response.content:
+                    self._console.print(
+                        Text(f"    text: {format_preview(turn.response.content)}", style="dim")
+                    )
+        else:
+            call = turn.tool_calls[0]
+            res = turn.tool_results[0] if turn.tool_results else None
+            target = format_target(call)
+            is_err = res is not None and res.is_error
+            note = sync_notes.get(call.id)
+
+            line = Text()
+            line.append(f"[{turn.step_index}] ", style="dim")
+            line.append(call.name, style="bold")
+            if target:
+                line.append(f"({target})", style="dim")
+            line.append(" -> ", style="dim")
+            line.append("ERR" if is_err else "OK", style="bold red" if is_err else "bold green")
+            if note:
+                line.append(f", {note}", style="cyan")
+            line.append(f" ({elapsed})", style="dim")
+            self._console.print(line)
+            if verbose:
+                if usage is not None:
+                    self._console.print(
+                        Text(
+                            f"    tokens: {usage.prompt_tokens}+{usage.completion_tokens}",
+                            style="dim",
+                        )
+                    )
+                if turn.response.content:
+                    self._console.print(
+                        Text(f"    text: {format_preview(turn.response.content)}", style="dim")
+                    )
+                if res is not None:
+                    self._console.print(
+                        Text(f"    output: {format_preview(res.output)}", style="dim")
+                    )
+        self._out.flush()
+
+    def render_compaction(self, event: CompactionEvent) -> None:
+        if event.stage == "tool_clear":
+            detail = (
+                f"cleared {event.affected_messages} old tool output(s) "
+                f"(-{event.chars_saved} chars)"
+            )
+        else:
+            elapsed = f"{event.latency_ms / 1000.0:.1f}s"
+            detail = (
+                f"summarized {event.affected_messages} older message(s) "
+                f"(-{event.chars_saved} chars, {elapsed})"
+            )
+        if self._console is None:
+            self._out.write(f"[compact] {detail}\n")
+            self._out.flush()
+            return
+        line = Text()
+        line.append("[compact] ", style=f"bold {SOLAR_GRADIENT[2]}")
+        line.append(detail, style="dim")
+        self._console.print(line)
+        self._out.flush()
+
+    def render_host_sync(self, added: int, modified: int, deleted: int) -> None:
+        detail = f"+{added} ~{modified} -{deleted}"
+        if self._console is None:
+            self._out.write(f"[host -> sandbox] {detail}\n")
+            self._out.flush()
+            return
+        line = Text()
+        line.append("[host -> sandbox] ", style="cyan")
+        line.append(detail, style="dim")
+        self._console.print(line)
+        self._out.flush()
+
+    def render_notice(
+        self,
+        message: str,
+        *,
+        tone: Literal["info", "warn", "error"] = "info",
+    ) -> None:
+        if self._console is None:
+            self._out.write(f"{message}\n")
+            self._out.flush()
+            return
+        if tone == "warn":
+            style = SOLAR_GRADIENT[2]
+        elif tone == "error":
+            style = "bold red"
+        else:
+            style = "dim"
+        self._console.print(Text(message, style=style))
+        self._out.flush()
+
+    def render_assistant(self, text: str) -> None:
+        if self._console is None:
+            self._out.write(f"{text}\n")
+            self._out.flush()
+            return
+        self._console.print(Markdown(text))
+        self._out.flush()

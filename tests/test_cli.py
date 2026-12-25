@@ -52,7 +52,9 @@ def test_build_parser_subcommands_and_defaults() -> None:
 
     run_defaults = parser.parse_args(["run"])
     assert run_defaults.command == "run"
-    assert run_defaults.workspace == Path(".")
+    assert run_defaults.workspace is None
+    assert parser.parse_args(["run", "-w"]).workspace == Path(".")
+    assert parser.parse_args(["run", "-w", "-m", "m1"]).workspace == Path(".")
     assert run_defaults.model is None
     assert run_defaults.base_url is None
     assert run_defaults.api_key_env == DEFAULT_API_KEY_ENV
@@ -1147,3 +1149,50 @@ def test_cmd_run_request_package_denied_on_non_tty(tmp_path: Path) -> None:
     assert (
         '[0] request_package(pip: pyyaml, httpx — "parse config") -> ERR' in out.getvalue()
     )
+
+
+def test_cmd_run_creates_scratch_workspace_when_omitted_and_caps_oversized(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "traces.db"
+    workspaces_dir = tmp_path / "workspaces"
+    args = build_parser().parse_args(["run", "-m", "mock-model", "--db", str(db_path)])
+    llm = ScriptedMockLLMClient(
+        [
+            LLMResponse(
+                tool_calls=[
+                    ToolCall(
+                        id="w1",
+                        name="write_file",
+                        arguments={"path": "hello.txt", "content": "hi\n"},
+                    )
+                ]
+            ),
+            LLMResponse(content="Created hello.txt."),
+        ]
+    )
+    out = io.StringIO()
+    assert (
+        _cmd_run(
+            args,
+            out=out,
+            err=io.StringIO(),
+            in_stream=io.StringIO("create hello.txt\n"),
+            llm_client=llm,
+            sandbox=InMemoryFakeSandbox(),
+            workspaces_dir=workspaces_dir,
+        )
+        == 0
+    )
+    created = list(workspaces_dir.iterdir())
+    assert len(created) == 1
+    assert (created[0] / "hello.txt").read_text(encoding="utf-8") == "hi\n"
+
+    big_ws = tmp_path / "big"
+    big_ws.mkdir()
+    (big_ws / "a.txt").write_bytes(b"12345")
+    (big_ws / "b.txt").write_bytes(b"67890")
+    with pytest.raises(ValueError, match="files"):
+        collect_workspace_files(big_ws, max_files=1)
+    with pytest.raises(ValueError, match="MB"):
+        collect_workspace_files(big_ws, max_bytes=8)

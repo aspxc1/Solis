@@ -42,14 +42,15 @@ Copy `.env.example` to `.env` (gitignored) and configure `OPENAI_API_KEY`, `OPEN
 ## CLI Usage
 
 ```bash
-solis run -w /path/to/repo
+solis run
+solis run -w
 solis run -w /path/to/repo -m gpt-4o-mini --compact-at-tokens 40000 --ask-search -v
 solis list
 solis show <run_id>
 solis prune
 ```
 
-`solis run` starts one isolated sandbox for an interactive multi-turn session against `-w/--workspace` (defaults to `.`) and stores traces in `<repo-root>/.runtime_data/traces.db` (override with `--db`). Common flags:
+`solis run` starts one isolated sandbox for an interactive multi-turn session. When `-w/--workspace` is omitted, Solis creates an empty scratch workspace under `<repo-root>/.runtime_data/workspaces/<run_id>` (kept after exit so generated files aren't lost); pass `-w` alone (or `-w .`) to work on the current directory. Traces are stored in `<repo-root>/.runtime_data/traces.db` (override with `--db`). Common flags:
 
 - `-m`, `--model`: Model identifier (falls back to `$SOLIS_MODEL`).
 - `--max-steps`, `--max-tokens`, `--max-wall-time-s`, `--max-tool-errors`: Circuit breaker limits (`--max-tool-errors` defaults to `4`).

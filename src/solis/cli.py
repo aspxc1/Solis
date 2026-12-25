@@ -51,10 +51,14 @@ from solis.types import (
     ToolCall,
     ToolResult,
 )
+from solis.ui import SessionUI
 
 _HARNESS_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_DB_PATH = _HARNESS_ROOT / ".runtime_data" / "traces.db"
+DEFAULT_WORKSPACES_DIR = _HARNESS_ROOT / ".runtime_data" / "workspaces"
 DEFAULT_ENV_FILE = _HARNESS_ROOT / ".env"
+MAX_WORKSPACE_FILES = 10_000
+MAX_WORKSPACE_BYTES = 250 * 1024 * 1024
 DEFAULT_API_KEY_ENV = "OPENAI_API_KEY"
 DEFAULT_MODEL_ENV = "SOLIS_MODEL"
 DEFAULT_BASE_URL_ENV = "OPENAI_BASE_URL"
@@ -168,11 +172,35 @@ def _list_git_workspace_paths(root: Path) -> list[str] | None:
     return paths
 
 
-def collect_workspace_files(root: Path) -> dict[str, bytes]:
+def collect_workspace_files(
+    root: Path,
+    *,
+    max_files: int = MAX_WORKSPACE_FILES,
+    max_bytes: int = MAX_WORKSPACE_BYTES,
+) -> dict[str, bytes]:
     _require_workspace_dir(root)
     git_paths = _list_git_workspace_paths(root)
+    files: dict[str, bytes] = {}
+    total_bytes = 0
+
+    def _add_file(rel_path: str, file_path: Path) -> None:
+        nonlocal total_bytes
+        if len(files) >= max_files:
+            raise ValueError(
+                f"Workspace exceeds {max_files} files — "
+                "pass -w <project-dir> or omit -w for an empty scratch workspace."
+            )
+        file_size = file_path.stat().st_size
+        if total_bytes + file_size > max_bytes:
+            limit_mb = max_bytes // (1024 * 1024)
+            raise ValueError(
+                f"Workspace exceeds {limit_mb} MB — "
+                "pass -w <project-dir> or omit -w for an empty scratch workspace."
+            )
+        files[rel_path] = file_path.read_bytes()
+        total_bytes += file_size
+
     if git_paths is not None:
-        files: dict[str, bytes] = {}
         for raw_rel in sorted(set(git_paths)):
             try:
                 rel_path = normalize_workspace_path(raw_rel)
@@ -192,10 +220,9 @@ def collect_workspace_files(root: Path) -> dict[str, bytes]:
                     break
             if has_symlink or not cur.is_file():
                 continue
-            files[rel_path] = cur.read_bytes()
+            _add_file(rel_path, cur)
         return files
 
-    files = {}
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
         current_dir = Path(dirpath)
         kept_dirs: list[str] = []
@@ -214,7 +241,7 @@ def collect_workspace_files(root: Path) -> dict[str, bytes]:
             if full_path.is_symlink() or not full_path.is_file():
                 continue
             rel_path = normalize_workspace_path(full_path.relative_to(root).as_posix())
-            files[rel_path] = full_path.read_bytes()
+            _add_file(rel_path, full_path)
     return files
 
 
@@ -437,58 +464,6 @@ def _format_tool_target(call: ToolCall) -> str:
     return _format_preview(json.dumps(call.arguments, sort_keys=True))
 
 
-def _write_turn_progress(
-    turn: LoopTurn,
-    *,
-    out: TextIO,
-    verbose: bool,
-    sync_notes: dict[str, str],
-) -> None:
-    elapsed = f"{turn.response.latency_ms / 1000.0:.1f}s"
-    usage = turn.response.usage
-    if not turn.tool_calls:
-        if not turn.response.raw_tool_call_errors:
-            return
-        out.write(f"[{turn.step_index}] ERR: malformed tool call ({elapsed})\n")
-        if verbose:
-            if usage is not None:
-                out.write(f"    tokens: {usage.prompt_tokens}+{usage.completion_tokens}\n")
-            if turn.response.content:
-                out.write(f"    text: {_format_preview(turn.response.content)}\n")
-    else:
-        call = turn.tool_calls[0]
-        res = turn.tool_results[0] if turn.tool_results else None
-        target = _format_tool_target(call)
-        label = f"{call.name}({target})" if target else call.name
-        outcome = "ERR" if (res is not None and res.is_error) else "OK"
-        note = sync_notes.get(call.id)
-        suffix = f", {note}" if note else ""
-        out.write(f"[{turn.step_index}] {label} -> {outcome}{suffix} ({elapsed})\n")
-        if verbose:
-            if usage is not None:
-                out.write(f"    tokens: {usage.prompt_tokens}+{usage.completion_tokens}\n")
-            if turn.response.content:
-                out.write(f"    text: {_format_preview(turn.response.content)}\n")
-            if res is not None:
-                out.write(f"    output: {_format_preview(res.output)}\n")
-    out.flush()
-
-
-def _write_compaction_event(event: CompactionEvent, *, out: TextIO) -> None:
-    if event.stage == "tool_clear":
-        out.write(
-            f"[compact] cleared {event.affected_messages} old tool output(s) "
-            f"(-{event.chars_saved} chars)\n"
-        )
-    else:
-        elapsed = f"{event.latency_ms / 1000.0:.1f}s"
-        out.write(
-            f"[compact] summarized {event.affected_messages} older message(s) "
-            f"(-{event.chars_saved} chars, {elapsed})\n"
-        )
-    out.flush()
-
-
 def _cmd_run(
     args: argparse.Namespace,
     *,
@@ -499,6 +474,7 @@ def _cmd_run(
     sandbox: SandboxProtocol | None = None,
     web_search: WebSearchProvider | None = None,
     env_file: Path | None = None,
+    workspaces_dir: Path | None = None,
 ) -> int:
     if env_file is not None:
         load_dotenv(env_file)
@@ -518,9 +494,16 @@ def _cmd_run(
         base_url = args.base_url or os.environ.get(DEFAULT_BASE_URL_ENV)
         active_llm = OpenAICompatibleClient(model=model, api_key=api_key, base_url=base_url)
 
+    run_id = uuid.uuid4().hex[:12]
+    if args.workspace is None:
+        workspace = (workspaces_dir or DEFAULT_WORKSPACES_DIR) / run_id
+        workspace.mkdir(parents=True, exist_ok=True)
+    else:
+        workspace = args.workspace
+
     try:
-        before_files = collect_workspace_files(args.workspace)
-    except (FileNotFoundError, UnsafePathError) as exc:
+        before_files = collect_workspace_files(workspace)
+    except (FileNotFoundError, UnsafePathError, ValueError) as exc:
         err.write(f"{exc}\n")
         return 1
 
@@ -528,7 +511,7 @@ def _cmd_run(
         None if args.no_check else make_post_edit_check_hook(DEFAULT_POST_EDIT_CHECKS)
     )
     syncer = _LiveHostSyncer(
-        args.workspace,
+        workspace,
         before_files,
         check_hook=check_hook,
     )
@@ -540,6 +523,10 @@ def _cmd_run(
         active_search = TavilySearchProvider(api_key=tavily_key) if tavily_key else None
 
     registry = build_default_registry(web_search=active_search)
+    ui = SessionUI(out)
+    search_mode = (
+        "off" if active_search is None else ("ask" if args.ask_search else "on")
+    )
     stream_in = in_stream if in_stream is not None else sys.stdin
     policy_rules: dict[str, PolicyDecision] = {"request_package": PolicyDecision.ASK}
     if args.ask_search:
@@ -559,7 +546,6 @@ def _cmd_run(
             max_consecutive_tool_errors=args.max_tool_errors,
         )
     )
-    run_id = uuid.uuid4().hex[:12]
     active_sandbox: SandboxProtocol = (
         sandbox if sandbox is not None else DockerSandbox(run_id=run_id)
     )
@@ -603,18 +589,19 @@ def _cmd_run(
                             error_text=error_text,
                         )
                     )
-                    _write_turn_progress(
+                    ui.render_turn(
                         turn,
-                        out=out,
                         verbose=args.verbose,
                         sync_notes=syncer.notes,
+                        format_target=_format_tool_target,
+                        format_preview=_format_preview,
                     )
 
                 def on_compaction(event: CompactionEvent) -> None:
                     delta = event.prompt_tokens + event.completion_tokens
                     if delta > 0:
                         store.add_run_tokens(run_id, delta)
-                    _write_compaction_event(event, out=out)
+                    ui.render_compaction(event)
 
                 loop = AgentLoop(
                     llm=active_llm,
@@ -633,14 +620,17 @@ def _cmd_run(
                 )
                 session = loop.start_session(system_prompt=system_prompt)
 
-                out.write("Solis\n")
-                out.write(f"Run: {run_id} | Model: {model} | Workspace: {args.workspace}\n")
-                out.write("Commands: /compact, /status, /exit\n")
-                out.flush()
+                ui.render_banner(
+                    run_id=run_id,
+                    model=model,
+                    workspace=workspace,
+                    checks_enabled=not args.no_check,
+                    search_mode=search_mode,
+                    compact_at_tokens=args.compact_at_tokens,
+                )
 
                 while True:
-                    out.write("\n> ")
-                    out.flush()
+                    ui.render_prompt()
                     try:
                         raw = stream_in.readline()
                     except KeyboardInterrupt:
@@ -656,7 +646,7 @@ def _cmd_run(
                     if user_text == "/status":
                         net = syncer.net_summary()
                         out.write(
-                            f"Run: {run_id} | Model: {model} | Workspace: {args.workspace}\n"
+                            f"Run: {run_id} | Model: {model} | Workspace: {workspace}\n"
                         )
                         out.write(
                             f"Steps: {session.step_index} | Tokens: {session.total_tokens} "
@@ -683,11 +673,11 @@ def _cmd_run(
 
                     host_delta = syncer.pull_host_changes(active_sandbox)
                     if host_delta.changed_count > 0:
-                        out.write(
-                            f"[host -> sandbox] +{len(host_delta.added)} "
-                            f"~{len(host_delta.modified)} -{len(host_delta.deleted)}\n"
+                        ui.render_host_sync(
+                            len(host_delta.added),
+                            len(host_delta.modified),
+                            len(host_delta.deleted),
                         )
-                        out.flush()
 
                     store.append_messages(
                         run_id,
@@ -696,8 +686,8 @@ def _cmd_run(
                     try:
                         turn_res = session.send(user_text)
                     except KeyboardInterrupt:
-                        out.write("\n[interrupted — session still active]\n")
-                        out.flush()
+                        out.write("\n")
+                        ui.render_notice("[interrupted — session still active]", tone="warn")
                         continue
                     except Exception as exc:
                         had_error = True
@@ -707,12 +697,15 @@ def _cmd_run(
 
                     if turn_res.breaker_reason is not None:
                         last_breaker_reason = turn_res.breaker_reason
-                        out.write(f"[stopped: {turn_res.breaker_reason.value}]\n")
+                        ui.render_notice(
+                            f"[stopped: {turn_res.breaker_reason.value}]",
+                            tone="error",
+                        )
                     else:
                         had_error = False
                         last_breaker_reason = None
                         if turn_res.final_summary:
-                            out.write(f"{turn_res.final_summary}\n")
+                            ui.render_assistant(turn_res.final_summary)
                     out.flush()
 
                 if had_error:
@@ -858,9 +851,14 @@ def build_parser() -> argparse.ArgumentParser:
     run_parser.add_argument(
         "-w",
         "--workspace",
+        nargs="?",
+        const=Path("."),
         type=Path,
-        default=Path("."),
-        help="Host workspace directory to seed into the sandbox.",
+        default=None,
+        help=(
+            "Host workspace directory to seed into the sandbox "
+            "(omit -w for an empty scratch workspace; pass -w alone for current dir)."
+        ),
     )
     run_parser.add_argument(
         "-m",
