@@ -5,7 +5,6 @@ import pytest
 from agent_harness.llm import ScriptedMockLLMClient
 from agent_harness.runtime.agent_loop import AgentLoop
 from agent_harness.runtime.breakers import CircuitBreaker
-from agent_harness.runtime.sandbox import InMemoryFakeSandbox
 from agent_harness.types import (
     BreakerConfig,
     BreakerReason,
@@ -15,6 +14,7 @@ from agent_harness.types import (
     ToolCall,
     ToolResult,
 )
+from fakes import InMemoryFakeSandbox
 
 
 class FakeClock:

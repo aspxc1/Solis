@@ -23,7 +23,6 @@ from agent_harness.cli import (
 )
 from agent_harness.llm import ScriptedMockLLMClient
 from agent_harness.runtime.paths import UnsafePathError
-from agent_harness.runtime.sandbox import InMemoryFakeSandbox
 from agent_harness.runtime.trace_store import TraceStore
 from agent_harness.runtime.web_search import WebSearchResult
 from agent_harness.types import (
@@ -37,6 +36,7 @@ from agent_harness.types import (
     ToolCall,
     ToolResult,
 )
+from fakes import InMemoryFakeSandbox
 
 
 def _try_symlink(link_path: Path, target: Path, *, target_is_directory: bool = False) -> bool:

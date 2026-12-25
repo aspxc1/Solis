@@ -9,18 +9,14 @@ from agent_harness.runtime.paths import UnsafeArchiveError, UnsafePathError
 from agent_harness.runtime.sandbox import (
     MANAGED_LABEL_KEY,
     RUN_ID_LABEL_KEY,
-    SEARCH_MAX_LINE_CHARS,
     DockerSandbox,
-    InMemoryFakeSandbox,
     SandboxConfig,
     SandboxError,
-    SandboxNotStartedError,
     _collect_bounded_stream,
     format_numbered_lines,
     parse_cgroup_oom_kill_count,
     prune_orphans,
 )
-from agent_harness.types import ExecResult
 
 
 def test_format_numbered_lines() -> None:
@@ -34,96 +30,6 @@ def test_format_numbered_lines() -> None:
     for start_line, end_line in ((0, None), (None, 0), (3, 2)):
         with pytest.raises(ValueError):
             format_numbered_lines("a\nb\nc", start_line=start_line, end_line=end_line)
-
-
-def test_fake_sandbox_requires_start() -> None:
-    sb = InMemoryFakeSandbox(initial_files={"a.py": b"print(1)\n"})
-
-    for call in (
-        lambda: sb.seed_files({"b.py": b"x"}),
-        lambda: sb.export_files(),
-        lambda: sb.read_file("a.py"),
-        lambda: sb.write_file("a.py", "y"),
-        lambda: sb.list_files("."),
-        lambda: sb.exec(["pytest"]),
-    ):
-        with pytest.raises(SandboxNotStartedError):
-            call()
-
-    sb.start()
-    sb.close()
-    sb.close()
-
-    with pytest.raises(SandboxNotStartedError):
-        sb.read_file("a.py")
-
-
-def test_fake_sandbox_file_lifecycle() -> None:
-    with InMemoryFakeSandbox(initial_files={"./src/app.py": b"a = 1\nb = 2\n"}) as sb:
-        assert sb.image_id == "fake-sandbox:test"
-        assert sb.list_files(".") == ["src/app.py"]
-        assert sb.read_file("src/app.py") == "1: a = 1\n2: b = 2"
-        assert sb.read_file("src/app.py", start_line=2, end_line=2) == "2: b = 2"
-
-        sb.seed_files({"tests/test_app.py": b"def test_ok(): assert True\n"})
-        sb.write_file("src/app.py", "a = 10\nb = 20\n")
-
-        assert sb.list_files(".") == ["src/app.py", "tests/test_app.py"]
-        assert sb.list_files("src") == ["src/app.py"]
-
-        exported = sb.export_files()
-        assert exported == {
-            "src/app.py": b"a = 10\nb = 20\n",
-            "tests/test_app.py": b"def test_ok(): assert True\n",
-        }
-        exported["src/app.py"] = b"mutated"
-        assert sb.read_file("src/app.py", start_line=1, end_line=1) == "1: a = 10"
-
-        with pytest.raises(FileNotFoundError):
-            sb.read_file("missing.py")
-
-        sb.delete_file("tests/test_app.py")
-        assert sb.list_files(".") == ["src/app.py"]
-        sb.delete_file("tests/test_app.py")
-        with pytest.raises(UnsafePathError):
-            sb.delete_file("../escape.py")
-
-
-def test_fake_sandbox_rejects_unsafe_paths() -> None:
-    bad_path = "../escape.py"
-    with InMemoryFakeSandbox() as sb:
-        with pytest.raises(UnsafePathError):
-            sb.read_file(bad_path)
-        with pytest.raises(UnsafePathError):
-            sb.write_file(bad_path, "evil")
-        with pytest.raises(UnsafePathError):
-            sb.list_files(bad_path)
-        with pytest.raises(UnsafePathError):
-            sb.seed_files({bad_path: b"evil"})
-
-
-def test_fake_sandbox_exec_queue_and_handler() -> None:
-    queued = ExecResult(exit_code=1, stdout="1 failed\n")
-    with InMemoryFakeSandbox(exec_results=[queued]) as sb:
-        with pytest.raises(ValueError):
-            sb.exec([])
-
-        res = sb.exec(["python", "-m", "pytest"])
-        assert res == queued
-        assert sb.exec_history == [["python", "-m", "pytest"]]
-
-        with pytest.raises(SandboxError):
-            sb.exec(["python", "-m", "pytest"])
-
-    with InMemoryFakeSandbox(
-        exec_handler=lambda argv, timeout_s: ExecResult(
-            exit_code=0,
-            stdout=f"{' '.join(argv)}@{timeout_s}",
-        )
-    ) as sb:
-        handled = sb.exec(["echo", "hi"], timeout_s=5.0)
-        assert handled.stdout == "echo hi@5.0"
-        assert sb.exec_history == [["echo", "hi"]]
 
 
 @pytest.mark.docker
@@ -434,68 +340,6 @@ def test_prune_orphans_removes_leaked_container_and_volume() -> None:
         )
     finally:
         prune_orphans(docker_client, run_id=run_id)
-
-
-def test_fake_sandbox_read_bytes_preserves_raw_content() -> None:
-    raw = b"alpha\r\nbeta\r\n"
-    with InMemoryFakeSandbox(initial_files={"note.txt": raw}) as sb:
-        assert sb.read_bytes("note.txt") == raw
-        with pytest.raises(FileNotFoundError):
-            sb.read_bytes("missing.txt")
-        with pytest.raises(UnsafePathError):
-            sb.read_bytes("../escape.txt")
-
-
-def test_fake_sandbox_search_files() -> None:
-    long_line = "needle " + ("x" * (SEARCH_MAX_LINE_CHARS + 50))
-    initial = {
-        "a.py": b"foo = 1\nother = 2\n",
-        "sub/b.py": b"bar = 3\n",
-        "sub/c.txt": b"foo in text\n",
-        "sub/long.py": f"{long_line}\n".encode(),
-        "sub/bin.dat": b"foo\x00bar",
-        "__pycache__/cached.py": b"foo cached\n",
-        ".pytest_cache/state": b"foo state\n",
-    }
-    with InMemoryFakeSandbox(initial_files=initial) as sb:
-        matches, truncated = sb.search_files("foo|bar")
-        assert truncated is False
-        assert matches == [
-            "a.py:1:foo = 1",
-            "sub/b.py:1:bar = 3",
-            "sub/c.txt:1:foo in text",
-        ]
-
-        sub_matches, sub_trunc = sb.search_files("foo|bar", path="sub", glob="*.py")
-        assert sub_trunc is False
-        assert sub_matches == ["sub/b.py:1:bar = 3"]
-
-        file_matches, file_trunc = sb.search_files("foo", path="a.py")
-        assert file_trunc is False
-        assert file_matches == ["a.py:1:foo = 1"]
-
-        long_matches, long_trunc = sb.search_files("needle")
-        assert long_trunc is False
-        assert len(long_matches) == 1
-        assert long_matches[0].startswith("sub/long.py:1:")
-        assert long_matches[0].endswith("...")
-        assert len(long_matches[0]) <= len("sub/long.py:1:") + SEARCH_MAX_LINE_CHARS + 3
-
-        capped, cap_trunc = sb.search_files("foo|bar", max_results=2)
-        assert cap_trunc is True
-        assert len(capped) == 2
-
-        empty, empty_trunc = sb.search_files("no_such_token")
-        assert (empty, empty_trunc) == ([], False)
-
-        with pytest.raises(ValueError):
-            sb.search_files("[unclosed")
-        with pytest.raises(FileNotFoundError):
-            sb.search_files("foo", path="missing_dir")
-        with pytest.raises(UnsafePathError):
-            sb.search_files("foo", path="../escape")
-        with pytest.raises(UnsafePathError):
-            sb.search_files("foo", glob="-e")
 
 
 @pytest.mark.docker

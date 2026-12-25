@@ -11,7 +11,6 @@ from agent_harness.runtime.policy import (
     ToolPolicy,
     make_cli_approver,
 )
-from agent_harness.runtime.sandbox import InMemoryFakeSandbox
 from agent_harness.types import (
     BreakerConfig,
     BreakerReason,
@@ -21,6 +20,7 @@ from agent_harness.types import (
     ToolCall,
     ToolResult,
 )
+from fakes import InMemoryFakeSandbox
 
 
 class _TtyStringIO(io.StringIO):

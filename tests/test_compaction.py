@@ -11,7 +11,6 @@ from agent_harness.runtime.compaction import (
     format_transcript_for_summary,
     summarize_older_turns,
 )
-from agent_harness.runtime.sandbox import InMemoryFakeSandbox
 from agent_harness.types import (
     BreakerConfig,
     BreakerReason,
@@ -22,6 +21,7 @@ from agent_harness.types import (
     TokenUsage,
     ToolCall,
 )
+from fakes import InMemoryFakeSandbox
 
 
 def _sample_messages() -> list[ChatMessage]:

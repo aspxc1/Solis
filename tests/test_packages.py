@@ -12,8 +12,8 @@ from agent_harness.runtime.packages import (
     validate_package_specs,
 )
 from agent_harness.runtime.policy import ApprovalOutcome, PolicyDecision, ToolPolicy
-from agent_harness.runtime.sandbox import InMemoryFakeSandbox
 from agent_harness.types import LLMResponse, RunStatus, ToolCall
+from fakes import InMemoryFakeSandbox
 
 
 @pytest.mark.parametrize(

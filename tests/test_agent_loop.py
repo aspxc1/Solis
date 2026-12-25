@@ -15,7 +15,6 @@ from agent_harness.runtime.agent_loop import (
     make_post_edit_check_hook,
 )
 from agent_harness.runtime.paths import UnsafePathError
-from agent_harness.runtime.sandbox import InMemoryFakeSandbox
 from agent_harness.types import (
     BreakerReason,
     ExecResult,
@@ -26,6 +25,7 @@ from agent_harness.types import (
     ToolCall,
     ToolResult,
 )
+from fakes import InMemoryFakeSandbox
 
 
 def test_default_registry_definitions_and_duplicate_rejection() -> None:

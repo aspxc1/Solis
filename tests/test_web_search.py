@@ -8,7 +8,6 @@ import pytest
 from agent_harness.llm import ScriptedMockLLMClient
 from agent_harness.runtime.agent_loop import AgentLoop, build_default_registry
 from agent_harness.runtime.policy import PolicyDecision, ToolPolicy
-from agent_harness.runtime.sandbox import InMemoryFakeSandbox
 from agent_harness.runtime.web_search import (
     DEFAULT_MAX_QUERY_CHARS,
     TavilySearchProvider,
@@ -17,6 +16,7 @@ from agent_harness.runtime.web_search import (
     format_search_results,
 )
 from agent_harness.types import LLMResponse, RunStatus, ToolCall
+from fakes import InMemoryFakeSandbox
 
 
 class _FakeSearchProvider:
