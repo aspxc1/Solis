@@ -8,8 +8,9 @@ from pathlib import Path
 
 import pytest
 
-from agent_harness import cli
-from agent_harness.cli import (
+from fakes import InMemoryFakeSandbox
+from solis import cli
+from solis.cli import (
     DEFAULT_API_KEY_ENV,
     DEFAULT_DB_PATH,
     DEFAULT_MODEL_ENV,
@@ -21,11 +22,11 @@ from agent_harness.cli import (
     main,
     sync_workspace_files,
 )
-from agent_harness.llm import ScriptedMockLLMClient
-from agent_harness.runtime.paths import UnsafePathError
-from agent_harness.runtime.trace_store import TraceStore
-from agent_harness.runtime.web_search import WebSearchResult
-from agent_harness.types import (
+from solis.llm import ScriptedMockLLMClient
+from solis.runtime.paths import UnsafePathError
+from solis.runtime.trace_store import TraceStore
+from solis.runtime.web_search import WebSearchResult
+from solis.types import (
     BreakerReason,
     ExecResult,
     LLMResponse,
@@ -36,7 +37,6 @@ from agent_harness.types import (
     ToolCall,
     ToolResult,
 )
-from fakes import InMemoryFakeSandbox
 
 
 def _try_symlink(link_path: Path, target: Path, *, target_is_directory: bool = False) -> bool:
@@ -658,7 +658,7 @@ def test_cmd_run_blocked_sync_returns_error_without_traceback(tmp_path: Path) ->
     )
     err_text = err.getvalue()
     assert "Host sync blocked" in err_text
-    assert "harness show" in err_text
+    assert "solis show" in err_text
     assert not (ws_unresolved / ".env").exists()
 
     ws_recover = tmp_path / "ws_recover"
@@ -991,7 +991,7 @@ def test_cmd_run_interactive_multi_turn_host_sync_and_commands(tmp_path: Path) -
         == 0
     )
     out_text = out.getvalue()
-    assert "Coding Agent Harness" in out_text
+    assert "Solis" in out_text
     assert "Nothing old enough to compact." in out_text
     assert "app.py currently sets x = 1." in out_text
     assert "nudged" not in out_text

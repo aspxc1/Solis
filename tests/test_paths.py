@@ -4,7 +4,7 @@ from collections.abc import Sequence
 
 import pytest
 
-from agent_harness.runtime.paths import (
+from solis.runtime.paths import (
     ArchiveLimits,
     UnsafeArchiveError,
     UnsafePathError,

@@ -2,8 +2,9 @@ from __future__ import annotations
 
 import pytest
 
-from agent_harness.llm import ContextOverflowError, ScriptedMockLLMClient
-from agent_harness.runtime.agent_loop import (
+from fakes import InMemoryFakeSandbox
+from solis.llm import ContextOverflowError, ScriptedMockLLMClient
+from solis.runtime.agent_loop import (
     AgentLoop,
     AgentLoopConfig,
     EditFileArgs,
@@ -14,8 +15,8 @@ from agent_harness.runtime.agent_loop import (
     build_default_registry,
     make_post_edit_check_hook,
 )
-from agent_harness.runtime.paths import UnsafePathError
-from agent_harness.types import (
+from solis.runtime.paths import UnsafePathError
+from solis.types import (
     BreakerReason,
     ExecResult,
     LLMResponse,
@@ -25,7 +26,6 @@ from agent_harness.types import (
     ToolCall,
     ToolResult,
 )
-from fakes import InMemoryFakeSandbox
 
 
 def test_default_registry_definitions_and_duplicate_rejection() -> None:

@@ -11,7 +11,7 @@ from typing import Self
 
 from pydantic import BaseModel
 
-from agent_harness.types import (
+from solis.types import (
     BreakerReason,
     ChatMessage,
     MessageRole,

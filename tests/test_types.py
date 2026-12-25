@@ -5,7 +5,7 @@ from datetime import UTC, datetime
 import pytest
 from pydantic import ValidationError
 
-from agent_harness.types import (
+from solis.types import (
     BreakerConfig,
     BreakerReason,
     BreakerVerdict,

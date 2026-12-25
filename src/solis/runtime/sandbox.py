@@ -16,22 +16,22 @@ import docker
 from docker.errors import APIError, BuildError, NotFound
 from docker.types import Mount
 
-from agent_harness.runtime.packages import (
+from solis.runtime.packages import (
     PackageManager,
     render_package_dockerfile,
     validate_package_specs,
 )
-from agent_harness.runtime.paths import (
+from solis.runtime.paths import (
     UnsafePathError,
     normalize_workspace_path,
     validate_tar_archive,
 )
-from agent_harness.types import ExecResult
+from solis.types import ExecResult
 
-DEFAULT_IMAGE = "agent-harness-sandbox:latest"
+DEFAULT_IMAGE = "solis-sandbox:latest"
 WORKSPACE_DIR = "/workspace"
-MANAGED_LABEL_KEY = "agent_harness.managed"
-RUN_ID_LABEL_KEY = "agent_harness.run_id"
+MANAGED_LABEL_KEY = "solis.managed"
+RUN_ID_LABEL_KEY = "solis.run_id"
 SANDBOX_UID = 1000
 SANDBOX_GID = 1000
 SEARCH_MAX_LINE_CHARS = 200
@@ -328,7 +328,7 @@ class DockerSandbox:
 
     @property
     def volume_name(self) -> str:
-        return f"agent-harness-ws-{self.run_id}"
+        return f"solis-ws-{self.run_id}"
 
     def __enter__(self) -> Self:
         self.start()
@@ -362,7 +362,7 @@ class DockerSandbox:
         return client.containers.run(
             image_ref,
             command=["sleep", "infinity"],
-            name=f"agent-harness-ctr-{self.run_id}-{self._build_counter}",
+            name=f"solis-ctr-{self.run_id}-{self._build_counter}",
             labels=self._managed_labels(),
             detach=True,
             init=True,
@@ -717,7 +717,7 @@ class DockerSandbox:
         base_image = self._image_id or self.config.image
         dockerfile = render_package_dockerfile(base_image, validated, manager=manager)
         self._build_counter += 1
-        tag = f"agent-harness-pkg-{self.run_id}:{self._build_counter}"
+        tag = f"solis-pkg-{self.run_id}:{self._build_counter}"
 
         try:
             new_image, _ = client.images.build(

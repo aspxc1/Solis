@@ -17,7 +17,7 @@ from openai import (
 )
 from openai.types.chat import ChatCompletion
 
-from agent_harness.llm import (
+from solis.llm import (
     ContextOverflowError,
     LLMRequestError,
     LLMTimeoutError,
@@ -27,7 +27,7 @@ from agent_harness.llm import (
     _serialize_messages,
     _serialize_tools,
 )
-from agent_harness.types import (
+from solis.types import (
     ChatMessage,
     LLMResponse,
     MessageRole,

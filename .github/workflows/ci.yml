@@ -31,5 +31,5 @@ jobs:
           enable-cache: true
       - run: uv python install 3.12
       - run: uv sync --locked
-      - run: docker build -f docker/sandbox.Dockerfile -t agent-harness-sandbox:latest .
+      - run: docker build -f docker/sandbox.Dockerfile -t solis-sandbox:latest .
       - run: uv run pytest -v tests/test_sandbox.py -m docker

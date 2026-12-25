@@ -7,9 +7,9 @@ from collections.abc import Callable, Sequence
 from pathlib import PurePosixPath
 from typing import Self
 
-from agent_harness.runtime.packages import PackageManager, validate_package_specs
-from agent_harness.runtime.paths import normalize_workspace_path
-from agent_harness.runtime.sandbox import (
+from solis.runtime.packages import PackageManager, validate_package_specs
+from solis.runtime.paths import normalize_workspace_path
+from solis.runtime.sandbox import (
     SEARCH_MAX_LINE_CHARS,
     SEARCH_SKIP_DIRS,
     SandboxError,
@@ -17,7 +17,7 @@ from agent_harness.runtime.sandbox import (
     _validate_search_glob,
     format_numbered_lines,
 )
-from agent_harness.types import ExecResult
+from solis.types import ExecResult
 
 
 def _matches_search_glob(file_path: str, clean_glob: str) -> bool:

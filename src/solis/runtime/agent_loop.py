@@ -7,23 +7,23 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from agent_harness.llm import ContextOverflowError, LLMClient
-from agent_harness.runtime.breakers import CircuitBreaker
-from agent_harness.runtime.compaction import (
+from solis.llm import ContextOverflowError, LLMClient
+from solis.runtime.breakers import CircuitBreaker
+from solis.runtime.compaction import (
     CompactionEvent,
     clear_old_tool_outputs,
     summarize_older_turns,
 )
-from agent_harness.runtime.packages import MAX_PACKAGES_PER_REQUEST, PackageManager
-from agent_harness.runtime.paths import UnsafePathError, validate_writable_workspace_path
-from agent_harness.runtime.policy import ApprovalFn, ToolPolicy
-from agent_harness.runtime.sandbox import SandboxProtocol
-from agent_harness.runtime.web_search import (
+from solis.runtime.packages import MAX_PACKAGES_PER_REQUEST, PackageManager
+from solis.runtime.paths import UnsafePathError, validate_writable_workspace_path
+from solis.runtime.policy import ApprovalFn, ToolPolicy
+from solis.runtime.sandbox import SandboxProtocol
+from solis.runtime.web_search import (
     DEFAULT_MAX_QUERY_CHARS,
     WebSearchProvider,
     format_search_results,
 )
-from agent_harness.types import (
+from solis.types import (
     BreakerReason,
     ChatMessage,
     LLMResponse,

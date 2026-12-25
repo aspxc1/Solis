@@ -1,9 +1,10 @@
 from __future__ import annotations
 
-from agent_harness.llm import ContextOverflowError, ScriptedMockLLMClient
-from agent_harness.runtime.agent_loop import AgentLoop, AgentLoopConfig
-from agent_harness.runtime.breakers import CircuitBreaker
-from agent_harness.runtime.compaction import (
+from fakes import InMemoryFakeSandbox
+from solis.llm import ContextOverflowError, ScriptedMockLLMClient
+from solis.runtime.agent_loop import AgentLoop, AgentLoopConfig
+from solis.runtime.breakers import CircuitBreaker
+from solis.runtime.compaction import (
     CLEARED_TOOL_OUTPUT,
     COMPACTION_SUMMARY_PREFIX,
     CompactionEvent,
@@ -11,7 +12,7 @@ from agent_harness.runtime.compaction import (
     format_transcript_for_summary,
     summarize_older_turns,
 )
-from agent_harness.types import (
+from solis.types import (
     BreakerConfig,
     BreakerReason,
     ChatMessage,
@@ -21,7 +22,6 @@ from agent_harness.types import (
     TokenUsage,
     ToolCall,
 )
-from fakes import InMemoryFakeSandbox
 
 
 def _sample_messages() -> list[ChatMessage]:

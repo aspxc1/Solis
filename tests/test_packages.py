@@ -2,18 +2,18 @@ from __future__ import annotations
 
 import pytest
 
-from agent_harness.llm import ScriptedMockLLMClient
-from agent_harness.runtime.agent_loop import AgentLoop
-from agent_harness.runtime.packages import (
+from fakes import InMemoryFakeSandbox
+from solis.llm import ScriptedMockLLMClient
+from solis.runtime.agent_loop import AgentLoop
+from solis.runtime.packages import (
     MAX_PACKAGES_PER_REQUEST,
     PackageManager,
     render_package_dockerfile,
     validate_package_spec,
     validate_package_specs,
 )
-from agent_harness.runtime.policy import ApprovalOutcome, PolicyDecision, ToolPolicy
-from agent_harness.types import LLMResponse, RunStatus, ToolCall
-from fakes import InMemoryFakeSandbox
+from solis.runtime.policy import ApprovalOutcome, PolicyDecision, ToolPolicy
+from solis.types import LLMResponse, RunStatus, ToolCall
 
 
 @pytest.mark.parametrize(
@@ -83,9 +83,9 @@ def test_render_package_dockerfile() -> None:
         "USER 1000:1000\n"
     )
 
-    apt_df = render_package_dockerfile("agent-harness-sandbox:latest", ["jq"], manager="apt")
+    apt_df = render_package_dockerfile("solis-sandbox:latest", ["jq"], manager="apt")
     assert apt_df == (
-        "FROM agent-harness-sandbox:latest\n"
+        "FROM solis-sandbox:latest\n"
         "USER 0:0\n"
         "RUN DEBIAN_FRONTEND=noninteractive apt-get update "
         "&& apt-get install -y --no-install-recommends -- jq "

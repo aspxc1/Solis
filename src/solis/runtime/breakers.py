@@ -3,7 +3,7 @@ from __future__ import annotations
 import time
 from collections.abc import Callable
 
-from agent_harness.types import (
+from solis.types import (
     BreakerConfig,
     BreakerReason,
     BreakerVerdict,

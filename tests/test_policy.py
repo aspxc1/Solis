@@ -2,16 +2,17 @@ from __future__ import annotations
 
 import io
 
-from agent_harness.llm import ScriptedMockLLMClient
-from agent_harness.runtime.agent_loop import AgentLoop
-from agent_harness.runtime.breakers import CircuitBreaker
-from agent_harness.runtime.policy import (
+from fakes import InMemoryFakeSandbox
+from solis.llm import ScriptedMockLLMClient
+from solis.runtime.agent_loop import AgentLoop
+from solis.runtime.breakers import CircuitBreaker
+from solis.runtime.policy import (
     ApprovalOutcome,
     PolicyDecision,
     ToolPolicy,
     make_cli_approver,
 )
-from agent_harness.types import (
+from solis.types import (
     BreakerConfig,
     BreakerReason,
     ExecResult,
@@ -20,7 +21,6 @@ from agent_harness.types import (
     ToolCall,
     ToolResult,
 )
-from fakes import InMemoryFakeSandbox
 
 
 class _TtyStringIO(io.StringIO):

@@ -5,8 +5,8 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Literal
 
-from agent_harness.llm import ContextOverflowError, LLMClient
-from agent_harness.types import ChatMessage, LLMResponse, MessageRole
+from solis.llm import ContextOverflowError, LLMClient
+from solis.types import ChatMessage, LLMResponse, MessageRole
 
 CLEARED_TOOL_OUTPUT = "[tool output cleared — re-read or re-run if needed]"
 COMPACTION_SUMMARY_PREFIX = "[Compacted history summary]"

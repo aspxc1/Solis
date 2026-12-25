@@ -6,7 +6,7 @@ from collections.abc import Callable, Iterable, Mapping
 from enum import StrEnum
 from typing import TextIO
 
-from agent_harness.types import ToolCall
+from solis.types import ToolCall
 
 DEFAULT_NEVER_SESSION_ALLOW: frozenset[str] = frozenset({"request_package"})
 

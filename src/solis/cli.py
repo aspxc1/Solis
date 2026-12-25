@@ -14,8 +14,8 @@ from typing import TextIO
 
 from docker.errors import DockerException
 
-from agent_harness.llm import LLMClient, OpenAICompatibleClient
-from agent_harness.runtime.agent_loop import (
+from solis.llm import LLMClient, OpenAICompatibleClient
+from solis.runtime.agent_loop import (
     AgentLoop,
     AgentLoopConfig,
     LoopTurn,
@@ -23,24 +23,24 @@ from agent_harness.runtime.agent_loop import (
     build_default_registry,
     make_post_edit_check_hook,
 )
-from agent_harness.runtime.breakers import CircuitBreaker
-from agent_harness.runtime.compaction import CompactionEvent
-from agent_harness.runtime.paths import (
+from solis.runtime.breakers import CircuitBreaker
+from solis.runtime.compaction import CompactionEvent
+from solis.runtime.paths import (
     PROTECTED_WORKSPACE_DIRS,
     UnsafePathError,
     is_env_filename,
     normalize_workspace_path,
     validate_writable_workspace_path,
 )
-from agent_harness.runtime.policy import PolicyDecision, ToolPolicy, make_cli_approver
-from agent_harness.runtime.sandbox import DockerSandbox, SandboxProtocol, prune_orphans
-from agent_harness.runtime.trace_store import TraceStore
-from agent_harness.runtime.web_search import (
+from solis.runtime.policy import PolicyDecision, ToolPolicy, make_cli_approver
+from solis.runtime.sandbox import DockerSandbox, SandboxProtocol, prune_orphans
+from solis.runtime.trace_store import TraceStore
+from solis.runtime.web_search import (
     DEFAULT_TAVILY_API_KEY_ENV,
     TavilySearchProvider,
     WebSearchProvider,
 )
-from agent_harness.types import (
+from solis.types import (
     BreakerConfig,
     BreakerReason,
     ChatMessage,
@@ -56,7 +56,7 @@ _HARNESS_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_DB_PATH = _HARNESS_ROOT / ".runtime_data" / "traces.db"
 DEFAULT_ENV_FILE = _HARNESS_ROOT / ".env"
 DEFAULT_API_KEY_ENV = "OPENAI_API_KEY"
-DEFAULT_MODEL_ENV = "AGENT_HARNESS_MODEL"
+DEFAULT_MODEL_ENV = "SOLIS_MODEL"
 DEFAULT_BASE_URL_ENV = "OPENAI_BASE_URL"
 DEFAULT_SYSTEM_PROMPT = (
     "You are a coding agent working inside an isolated sandbox workspace. "
@@ -633,7 +633,7 @@ def _cmd_run(
                 )
                 session = loop.start_session(system_prompt=system_prompt)
 
-                out.write("Coding Agent Harness\n")
+                out.write("Solis\n")
                 out.write(f"Run: {run_id} | Model: {model} | Workspace: {args.workspace}\n")
                 out.write("Commands: /compact, /status, /exit\n")
                 out.flush()
@@ -735,7 +735,7 @@ def _cmd_run(
                 except UnsafePathError as exc:
                     err.write(
                         f"Host sync blocked: {exc}. "
-                        f"Run 'harness show {run_id}' to inspect steps.\n"
+                        f"Run 'solis show {run_id}' to inspect steps.\n"
                     )
                     return 1
         except DockerException as exc:
@@ -759,7 +759,7 @@ def _cmd_run(
                 f"Synced: +{len(net_sync.added)} "
                 f"~{len(net_sync.modified)} -{len(net_sync.deleted)} "
                 "(partial edits already on host — run "
-                f"'git diff' or 'harness show {run_id}' to inspect)\n"
+                f"'git diff' or 'solis show {run_id}' to inspect)\n"
             )
 
     out.flush()
@@ -846,8 +846,8 @@ def _cmd_prune(args: argparse.Namespace, *, out: TextIO, err: TextIO) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="harness",
-        description="Coding Agent Runtime & Eval Harness",
+        prog="solis",
+        description="Solis — hardened Docker coding agent CLI",
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
 

@@ -5,18 +5,18 @@ import json
 import httpx
 import pytest
 
-from agent_harness.llm import ScriptedMockLLMClient
-from agent_harness.runtime.agent_loop import AgentLoop, build_default_registry
-from agent_harness.runtime.policy import PolicyDecision, ToolPolicy
-from agent_harness.runtime.web_search import (
+from fakes import InMemoryFakeSandbox
+from solis.llm import ScriptedMockLLMClient
+from solis.runtime.agent_loop import AgentLoop, build_default_registry
+from solis.runtime.policy import PolicyDecision, ToolPolicy
+from solis.runtime.web_search import (
     DEFAULT_MAX_QUERY_CHARS,
     TavilySearchProvider,
     WebSearchError,
     WebSearchResult,
     format_search_results,
 )
-from agent_harness.types import LLMResponse, RunStatus, ToolCall
-from fakes import InMemoryFakeSandbox
+from solis.types import LLMResponse, RunStatus, ToolCall
 
 
 class _FakeSearchProvider:

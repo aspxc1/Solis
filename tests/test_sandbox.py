@@ -5,8 +5,8 @@ import uuid
 import docker
 import pytest
 
-from agent_harness.runtime.paths import UnsafeArchiveError, UnsafePathError
-from agent_harness.runtime.sandbox import (
+from solis.runtime.paths import UnsafeArchiveError, UnsafePathError
+from solis.runtime.sandbox import (
     MANAGED_LABEL_KEY,
     RUN_ID_LABEL_KEY,
     DockerSandbox,
@@ -422,7 +422,7 @@ def test_docker_sandbox_install_packages_preserves_workspace_and_cleans_up() -> 
 
             with pytest.raises(SandboxError):
                 sb.install_packages(
-                    ["definitely-nonexistent-agent-harness-pkg-xyz"],
+                    ["definitely-nonexistent-solis-pkg-xyz"],
                     manager="pip",
                 )
             still_alive = sb.exec(["python", "-c", "print('alive')"])
@@ -501,12 +501,12 @@ def test_docker_sandbox_install_packages_keeps_old_container_when_spawn_fails() 
     sb = DockerSandbox(run_id="spawn-fail", client=_FakeClient())
     sb.start()
     assert sb.image_id == "sha256:base"
-    assert spawn_calls[0][1] == "agent-harness-ctr-spawn-fail-0"
+    assert spawn_calls[0][1] == "solis-ctr-spawn-fail-0"
 
     with pytest.raises(SandboxError, match="spawn boom"):
         sb.install_packages(["six"])
 
-    assert spawn_calls[1] == ("sha256:new1", "agent-harness-ctr-spawn-fail-1")
+    assert spawn_calls[1] == ("sha256:new1", "solis-ctr-spawn-fail-1")
     assert old_container.removed is False
     assert sb._container is old_container
     assert sb.image_id == "sha256:base"

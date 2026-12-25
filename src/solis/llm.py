@@ -30,7 +30,7 @@ from openai.types.chat import (
     ChatCompletionUserMessageParam,
 )
 
-from agent_harness.types import (
+from solis.types import (
     ChatMessage,
     LLMResponse,
     MessageRole,

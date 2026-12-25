@@ -8,10 +8,11 @@ from pathlib import Path
 
 import pytest
 
-from agent_harness.llm import ScriptedMockLLMClient
-from agent_harness.runtime.agent_loop import AgentLoop, LoopTurn
-from agent_harness.runtime.trace_store import SCHEMA_VERSION, SchemaVersionError, TraceStore
-from agent_harness.types import (
+from fakes import InMemoryFakeSandbox
+from solis.llm import ScriptedMockLLMClient
+from solis.runtime.agent_loop import AgentLoop, LoopTurn
+from solis.runtime.trace_store import SCHEMA_VERSION, SchemaVersionError, TraceStore
+from solis.types import (
     BreakerReason,
     ChatMessage,
     LLMResponse,
@@ -23,7 +24,6 @@ from agent_harness.types import (
     ToolCall,
     ToolResult,
 )
-from fakes import InMemoryFakeSandbox
 
 
 def test_trace_store_wal_pragmas_and_schema_version(tmp_path: Path) -> None:
