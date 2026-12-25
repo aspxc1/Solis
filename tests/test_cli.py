@@ -25,6 +25,7 @@ from agent_harness.llm import ScriptedMockLLMClient
 from agent_harness.runtime.paths import UnsafePathError
 from agent_harness.runtime.sandbox import InMemoryFakeSandbox
 from agent_harness.runtime.trace_store import TraceStore
+from agent_harness.runtime.web_search import WebSearchResult
 from agent_harness.types import (
     BreakerReason,
     ExecResult,
@@ -62,6 +63,7 @@ def test_build_parser_subcommands_and_defaults() -> None:
     assert run_defaults.max_tool_errors == 4
     assert run_defaults.compact_at_tokens is None
     assert run_defaults.no_check is False
+    assert run_defaults.ask_search is False
     assert run_defaults.verbose is False
 
     run_explicit = parser.parse_args(
@@ -88,6 +90,7 @@ def test_build_parser_subcommands_and_defaults() -> None:
             "--compact-at-tokens",
             "40000",
             "--no-check",
+            "--ask-search",
             "-v",
         ]
     )
@@ -102,6 +105,7 @@ def test_build_parser_subcommands_and_defaults() -> None:
     assert run_explicit.max_tool_errors == 2
     assert run_explicit.compact_at_tokens == 40000
     assert run_explicit.no_check is True
+    assert run_explicit.ask_search is True
     assert run_explicit.verbose is True
 
     list_args = parser.parse_args(["list", "--db", "t.db", "--limit", "5"])
@@ -1010,3 +1014,93 @@ def test_cmd_run_interactive_multi_turn_host_sync_and_commands(tmp_path: Path) -
         assert runs[0].status == RunStatus.COMPLETED
         steps = store.get_steps(runs[0].run_id)
         assert [s.step_index for s in steps] == [0, 1, 2, 3]
+
+
+def test_cmd_run_web_search_auto_and_ask_search(tmp_path: Path) -> None:
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    db_path = tmp_path / "traces.db"
+    parser = build_parser()
+
+    class _FakeSearch:
+        def __init__(self) -> None:
+            self.queries: list[str] = []
+
+        def search(self, query: str, *, max_results: int = 5) -> list[WebSearchResult]:
+            self.queries.append(query)
+            return [
+                WebSearchResult(
+                    title="Docs",
+                    url="https://example.com",
+                    snippet="Helpful snippet.",
+                )
+            ]
+
+    auto_provider = _FakeSearch()
+    out_auto = io.StringIO()
+    args_auto = parser.parse_args(
+        ["run", "-w", str(workspace), "-m", "mock-model", "--db", str(db_path)]
+    )
+    llm_auto = ScriptedMockLLMClient(
+        [
+            LLMResponse(
+                tool_calls=[
+                    ToolCall(id="w1", name="web_search", arguments={"query": "pytest docs"})
+                ]
+            ),
+            LLMResponse(content="Read the docs."),
+        ]
+    )
+    assert (
+        _cmd_run(
+            args_auto,
+            out=out_auto,
+            err=io.StringIO(),
+            in_stream=io.StringIO("look it up\n"),
+            llm_client=llm_auto,
+            sandbox=InMemoryFakeSandbox(),
+            web_search=auto_provider,
+        )
+        == 0
+    )
+    assert auto_provider.queries == ["pytest docs"]
+    assert '[0] web_search("pytest docs") -> OK' in out_auto.getvalue()
+
+    ask_provider = _FakeSearch()
+    out_ask = io.StringIO()
+    args_ask = parser.parse_args(
+        [
+            "run",
+            "-w",
+            str(workspace),
+            "-m",
+            "mock-model",
+            "--db",
+            str(db_path),
+            "--ask-search",
+        ]
+    )
+    llm_ask = ScriptedMockLLMClient(
+        [
+            LLMResponse(
+                tool_calls=[
+                    ToolCall(id="w2", name="web_search", arguments={"query": "private info"})
+                ]
+            ),
+            LLMResponse(content="Search was denied."),
+        ]
+    )
+    assert (
+        _cmd_run(
+            args_ask,
+            out=out_ask,
+            err=io.StringIO(),
+            in_stream=io.StringIO("look it up\n"),
+            llm_client=llm_ask,
+            sandbox=InMemoryFakeSandbox(),
+            web_search=ask_provider,
+        )
+        == 0
+    )
+    assert ask_provider.queries == []
+    assert '[0] web_search("private info") -> ERR' in out_ask.getvalue()

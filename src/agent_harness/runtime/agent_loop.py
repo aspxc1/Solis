@@ -17,6 +17,11 @@ from agent_harness.runtime.compaction import (
 from agent_harness.runtime.paths import UnsafePathError, validate_writable_workspace_path
 from agent_harness.runtime.policy import ApprovalFn, ToolPolicy
 from agent_harness.runtime.sandbox import SandboxProtocol
+from agent_harness.runtime.web_search import (
+    DEFAULT_MAX_QUERY_CHARS,
+    WebSearchProvider,
+    format_search_results,
+)
 from agent_harness.types import (
     BreakerReason,
     ChatMessage,
@@ -72,6 +77,13 @@ class RunCommandArgs(BaseModel):
 
     command: str = Field(min_length=1)
     timeout_s: float = Field(default=30.0, gt=0.0, le=300.0)
+
+
+class WebSearchArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    query: str = Field(min_length=1, max_length=DEFAULT_MAX_QUERY_CHARS)
+    max_results: int = Field(default=5, ge=1, le=10)
 
 
 PostToolHook = Callable[[ToolCall, ToolResult, SandboxProtocol], ToolResult]
@@ -339,7 +351,23 @@ def _handle_run_command(args: RunCommandArgs, sandbox: SandboxProtocol) -> str:
     return "\n".join(parts)
 
 
-def build_default_registry() -> ToolRegistry:
+def register_web_search_tool(registry: ToolRegistry, provider: WebSearchProvider) -> None:
+    def _handle_web_search(args: WebSearchArgs, sandbox: SandboxProtocol) -> str:
+        results = provider.search(args.query, max_results=args.max_results)
+        return format_search_results(args.query, results)
+
+    registry.register(
+        name="web_search",
+        description=(
+            "Search the web via the host (offline sandbox stays isolated). "
+            "Returns untrusted reference snippets for docs and API lookups."
+        ),
+        args_model=WebSearchArgs,
+        handler=_handle_web_search,
+    )
+
+
+def build_default_registry(*, web_search: WebSearchProvider | None = None) -> ToolRegistry:
     registry = ToolRegistry()
     registry.register(
         name="read_file",
@@ -384,6 +412,8 @@ def build_default_registry() -> ToolRegistry:
         args_model=RunCommandArgs,
         handler=_handle_run_command,
     )
+    if web_search is not None:
+        register_web_search_tool(registry, web_search)
     return registry
 
 
