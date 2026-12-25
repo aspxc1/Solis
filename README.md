@@ -29,6 +29,14 @@ docker build -f docker/sandbox.Dockerfile -t solis-sandbox:latest .
 docker run --rm --network none solis-sandbox:latest python -m pytest --version
 ```
 
+To run `solis` from any directory without activating `.venv`, install it globally as an editable `uv` tool:
+
+```bash
+uv tool install --editable .
+```
+
+If `~/.local/bin` (on Windows, `%USERPROFILE%\.local\bin`) is not yet on your `PATH`, run `uv tool update-shell` and open a new terminal. Keeping `--editable` ensures `solis` still resolves this repository's `.env` and `.runtime_data/traces.db` regardless of your working directory.
+
 Copy `.env.example` to `.env` (gitignored) and configure `OPENAI_API_KEY`, `OPENAI_BASE_URL`, and `SOLIS_MODEL`. Set `TAVILY_API_KEY` optionally to enable host-mediated `web_search`. Explicitly exported shell environment variables take precedence over `.env`.
 
 ## CLI Usage
