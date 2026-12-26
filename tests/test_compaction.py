@@ -1,7 +1,7 @@
 from __future__ import annotations
 
-from fakes import InMemoryFakeSandbox
-from solis.llm import ContextOverflowError, ScriptedMockLLMClient
+from fakes import InMemoryFakeSandbox, ScriptedMockLLMClient
+from solis.llm import ContextOverflowError
 from solis.runtime.agent_loop import AgentLoop, AgentLoopConfig
 from solis.runtime.breakers import CircuitBreaker
 from solis.runtime.compaction import (

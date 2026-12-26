@@ -4,7 +4,6 @@ import json
 import random
 import time
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from typing import Protocol
@@ -52,60 +51,6 @@ class LLMClient(Protocol):
         parallel_tool_calls: bool | None = None,
     ) -> LLMResponse:
         ...
-
-
-@dataclass(frozen=True, slots=True)
-class CallRecord:
-    messages: list[ChatMessage]
-    tools: list[ToolDefinition] | None
-    model: str | None
-    temperature: float
-    max_completion_tokens: int | None = None
-    parallel_tool_calls: bool | None = None
-
-
-class ScriptedMockLLMClient:
-    def __init__(
-        self,
-        responses: Sequence[LLMResponse | BaseException],
-        *,
-        default_model: str = "mock-model",
-    ) -> None:
-        self._responses: list[LLMResponse | BaseException] = list(responses)
-        self._cursor = 0
-        self.default_model = default_model
-        self.calls: list[CallRecord] = []
-
-    def complete(
-        self,
-        messages: list[ChatMessage],
-        tools: list[ToolDefinition] | None = None,
-        *,
-        model: str | None = None,
-        temperature: float = 0.0,
-        max_completion_tokens: int | None = None,
-        parallel_tool_calls: bool | None = None,
-    ) -> LLMResponse:
-        self.calls.append(
-            CallRecord(
-                messages=[m.model_copy(deep=True) for m in messages],
-                tools=[t.model_copy(deep=True) for t in tools] if tools is not None else None,
-                model=model,
-                temperature=temperature,
-                max_completion_tokens=max_completion_tokens,
-                parallel_tool_calls=parallel_tool_calls,
-            )
-        )
-        if self._cursor >= len(self._responses):
-            raise RuntimeError("ScriptedMockLLMClient exhausted all scripted responses")
-
-        item = self._responses[self._cursor]
-        self._cursor += 1
-        if isinstance(item, BaseException):
-            raise item
-
-        resolved_model = item.model or model or self.default_model
-        return item.model_copy(update={"model": resolved_model})
 
 
 def _serialize_messages(messages: Sequence[ChatMessage]) -> list[ChatCompletionMessageParam]:

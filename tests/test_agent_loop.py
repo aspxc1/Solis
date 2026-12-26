@@ -2,8 +2,8 @@ from __future__ import annotations
 
 import pytest
 
-from fakes import InMemoryFakeSandbox
-from solis.llm import ContextOverflowError, ScriptedMockLLMClient
+from fakes import InMemoryFakeSandbox, ScriptedMockLLMClient
+from solis.llm import ContextOverflowError
 from solis.runtime.agent_loop import (
     AgentLoop,
     AgentLoopConfig,

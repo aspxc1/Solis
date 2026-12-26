@@ -8,8 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from fakes import InMemoryFakeSandbox
-from solis.llm import ScriptedMockLLMClient
+from fakes import InMemoryFakeSandbox, ScriptedMockLLMClient
 from solis.runtime.agent_loop import AgentLoop, LoopTurn
 from solis.runtime.trace_store import SCHEMA_VERSION, SchemaVersionError, TraceStore
 from solis.types import (

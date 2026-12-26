@@ -7,7 +7,7 @@ A hardened Docker coding-agent runtime, provider-hardened OpenAI-compatible clie
 ## Repository Overview
 
 - `src/solis/types.py`: Strict Pydantic v2 schemas for runs, steps, messages, tool calls/results, exec results, token usage, and breaker verdicts.
-- `src/solis/llm.py`: OpenAI-compatible wire client with explicit retry ownership (`max_retries=0` on SDK), equal-jitter backoff + `Retry-After` handling, monotonic request deadlines, typed errors (`ContextOverflowError`, rate limit, auth, etc.), `cached_prompt_tokens` parsing, and `ScriptedMockLLMClient` for tests.
+- `src/solis/llm.py`: OpenAI-compatible wire client with explicit retry ownership (`max_retries=0` on SDK), equal-jitter backoff + `Retry-After` handling, monotonic request deadlines, typed errors (`ContextOverflowError`, rate limit, auth, etc.), and `cached_prompt_tokens` parsing.
 - `src/solis/cli.py`: Interactive `solis` CLI (`run`, `list`, `show`, `prune`) with repo-root `.env` auto-loading, slash commands (`/compact`, `/status`, `/exit`), and built-in post-edit syntax checks (`--no-check` to disable).
 - `src/solis/ui.py`: Rich-backed terminal UI (`SessionUI`) with solar ASCII banner (narrow/plain/`NO_COLOR` fallbacks), live step/compaction rendering, and tool-target/preview formatters.
 - `src/solis/runtime/`:
@@ -24,7 +24,7 @@ A hardened Docker coding-agent runtime, provider-hardened OpenAI-compatible clie
   - `packages.py`: Validation and Dockerfile rendering for host-mediated `pip` (`packaging.requirements.Requirement`, blocking direct URLs and markers) and `apt` (Debian Policy package-name allowlist) installs.
   - `breakers.py`: `CircuitBreaker` enforcing opt-in step/token/wall-clock caps and consecutive tool-error limits, with per-prompt counter resets.
   - `trace_store.py`: Thread-local SQLite WAL store (`BEGIN IMMEDIATE` write transactions, foreign keys, schema versioning) persisting `runs`, `steps`, and append-only `messages`.
-- `tests/fakes.py`: `InMemoryFakeSandbox` test double for fast unit tests of loop, compaction, policy, breaker, CLI, and store behavior.
+- `tests/fakes.py`: `InMemoryFakeSandbox` and `ScriptedMockLLMClient` test doubles for fast unit tests of loop, compaction, policy, breaker, CLI, and store behavior.
 - `docker/sandbox.Dockerfile`: Minimal pinned offline Python 3.12 + `ripgrep` + `pytest` container image (`solis-sandbox:latest`).
 - `.github/workflows/ci.yml`: GitHub Actions CI running `ruff`, `mypy`, unit tests, and Docker integration tests.
 

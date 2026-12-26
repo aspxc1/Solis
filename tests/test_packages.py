@@ -2,8 +2,7 @@ from __future__ import annotations
 
 import pytest
 
-from fakes import InMemoryFakeSandbox
-from solis.llm import ScriptedMockLLMClient
+from fakes import InMemoryFakeSandbox, ScriptedMockLLMClient
 from solis.runtime.agent_loop import AgentLoop
 from solis.runtime.packages import (
     MAX_PACKAGES_PER_REQUEST,

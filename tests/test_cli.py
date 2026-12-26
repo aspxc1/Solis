@@ -9,7 +9,7 @@ from typing import Any
 
 import pytest
 
-from fakes import InMemoryFakeSandbox
+from fakes import InMemoryFakeSandbox, ScriptedMockLLMClient
 from solis import cli
 from solis.cli import (
     DEFAULT_API_KEY_ENV,
@@ -20,7 +20,6 @@ from solis.cli import (
     load_dotenv,
     main,
 )
-from solis.llm import ScriptedMockLLMClient
 from solis.runtime.trace_store import TraceStore
 from solis.runtime.web_search import WebSearchProvider, WebSearchResult
 from solis.types import (

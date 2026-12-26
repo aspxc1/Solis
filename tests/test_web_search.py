@@ -5,8 +5,7 @@ import json
 import httpx
 import pytest
 
-from fakes import InMemoryFakeSandbox
-from solis.llm import ScriptedMockLLMClient
+from fakes import InMemoryFakeSandbox, ScriptedMockLLMClient
 from solis.runtime.agent_loop import AgentLoop
 from solis.runtime.policy import PolicyDecision, ToolPolicy
 from solis.runtime.tools import build_default_registry

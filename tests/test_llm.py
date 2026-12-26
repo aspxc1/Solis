@@ -17,12 +17,12 @@ from openai import (
 )
 from openai.types.chat import ChatCompletion
 
+from fakes import ScriptedMockLLMClient
 from solis.llm import (
     ContextOverflowError,
     LLMRequestError,
     LLMTimeoutError,
     OpenAICompatibleClient,
-    ScriptedMockLLMClient,
     _parse_completion,
     _serialize_messages,
     _serialize_tools,
