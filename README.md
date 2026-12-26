@@ -21,6 +21,7 @@ A hardened Docker coding-agent runtime, provider-hardened OpenAI-compatible clie
   - `sandbox.py`: `SandboxProtocol`, hardened `DockerSandbox` (`network_mode="none"`, `read_only=True` rootfs, per-run labeled named volume, UID `1000`, `tmpfs /tmp` `noexec,nosuid`, `ripgrep` search, streamed bounded output, two-tier timeouts, cgroups v2 OOM detection, derived ephemeral package images with spawn-first container swaps, and orphan pruning including managed images).
   - `agent_loop.py`: Declarative `ToolRegistry` with 7 built-in tools (`read_file`, `write_file`, `edit_file`, `list_files`, `search_files`, `run_command`, `request_package`), optional `web_search` when `TAVILY_API_KEY` is configured, and optional host-mediated git tools (`git_read`, `git_commit`, `git_branch`, `git_push`) when the workspace is a git repository root; single-tool-per-turn `AgentLoop` and multi-turn `AgentSession` with live `on_turn` / `on_compaction` callbacks, policy hooks, and suffix-based `make_post_edit_check_hook`.
   - `git_tools.py`: Structured host-mediated git operations (`is_git_repo_root`, `HostGitRunner`) with bounded read output, explicit-path commits, branch switching with sandbox resync, origin-only non-force pushes, and blocked-sync guards.
+  - `instructions.py`: Loads `~/.solis/AGENTS.md` and workspace-root `AGENTS.md` once at startup (symlink rejection, size cap, UTF-8 fallback) and appends them to the system prompt in `<project_instructions>` tags.
   - `compaction.py`: Two-stage batch context compaction (Stage 1 clears old tool outputs; Stage 2 summarizes older turns into a single handoff message) while preserving raw history in SQLite.
   - `policy.py`: Pluggable `ToolPolicy` (`ALLOW`, `DENY`, `ASK`), interactive CLI approver (`[y/N/a]`, or `[y/N]` for always-ask tools), and `DEFAULT_NEVER_SESSION_ALLOW = {"request_package", "git_commit", "git_branch", "git_push"}`.
   - `web_search.py`: Host-mediated Tavily web search (`httpx`, `Authorization: Bearer`) wrapped in randomized per-call `<untrusted_web_results nonce="...">` delimiters (Spotlighting).
@@ -67,6 +68,7 @@ solis prune
 - `--compact-at-tokens`: Proactively run two-stage compaction when prompt tokens reach this threshold (reactive compaction also runs on `ContextOverflowError`).
 - `--ask-search`: Require interactive approval before each `web_search` call.
 - `--no-check`: Disable built-in post-edit syntax checks (`.py`, `.json`).
+- `--no-instructions`: Skip loading `~/.solis/AGENTS.md` and workspace-root `AGENTS.md`.
 - `-v`, `--verbose`: Print token counts, assistant text, and tool output previews live.
 
 Inside a session:

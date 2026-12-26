@@ -65,6 +65,7 @@ def test_build_parser_subcommands_and_defaults() -> None:
     assert run_defaults.max_tool_errors == 4
     assert run_defaults.compact_at_tokens is None
     assert run_defaults.no_check is False
+    assert run_defaults.no_instructions is False
     assert run_defaults.ask_search is False
     assert run_defaults.verbose is False
 
@@ -1273,3 +1274,39 @@ def test_cmd_run_wires_git_tools_only_for_git_repo_root(tmp_path: Path) -> None:
         == 0
     )
     assert not any(t.name.startswith("git_") for t in (llm_plain.calls[0].tools or []))
+
+
+def test_cmd_run_loads_agents_md_and_respects_no_instructions(tmp_path: Path) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "AGENTS.md").write_text("Use pytest -q.\n", encoding="utf-8")
+    global_file = tmp_path / "global" / "AGENTS.md"
+    global_file.parent.mkdir()
+    global_file.write_text("Be concise.\n", encoding="utf-8")
+    db_path = tmp_path / "traces.db"
+
+    for extra_flags, expect_loaded in (([], True), (["--no-instructions"], False)):
+        args = build_parser().parse_args(
+            ["run", "-w", str(ws), "-m", "mock-model", "--db", str(db_path), *extra_flags]
+        )
+        out = io.StringIO()
+        llm = ScriptedMockLLMClient([LLMResponse(content="Ok.")])
+        assert (
+            _cmd_run(
+                args,
+                out=out,
+                err=io.StringIO(),
+                in_stream=io.StringIO("hi\n"),
+                llm_client=llm,
+                sandbox=InMemoryFakeSandbox(),
+                global_instructions_path=global_file,
+            )
+            == 0
+        )
+        sys_msg = llm.calls[0].messages[0].content or ""
+        if expect_loaded:
+            assert "Instructions: global, workspace" in out.getvalue()
+            assert sys_msg.index("Be concise.") < sys_msg.index("Use pytest -q.")
+        else:
+            assert "Instructions:" not in out.getvalue()
+            assert sys_msg == cli.DEFAULT_SYSTEM_PROMPT

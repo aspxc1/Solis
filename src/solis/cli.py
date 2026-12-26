@@ -26,6 +26,7 @@ from solis.runtime.agent_loop import (
 from solis.runtime.breakers import CircuitBreaker
 from solis.runtime.compaction import CompactionEvent
 from solis.runtime.git_tools import GIT_WRITE_TOOLS, HostGitRunner, is_git_repo_root
+from solis.runtime.instructions import build_system_prompt, load_project_instructions
 from solis.runtime.paths import (
     PROTECTED_WORKSPACE_DIRS,
     UnsafePathError,
@@ -502,6 +503,7 @@ def _cmd_run(
     web_search: WebSearchProvider | None = None,
     env_file: Path | None = None,
     workspaces_dir: Path | None = None,
+    global_instructions_path: Path | None = None,
 ) -> int:
     if env_file is not None:
         load_dotenv(env_file)
@@ -594,7 +596,12 @@ def _cmd_run(
             max_consecutive_tool_errors=args.max_tool_errors,
         )
     )
-    system_prompt = DEFAULT_SYSTEM_PROMPT
+    loaded_instructions = (
+        []
+        if args.no_instructions
+        else load_project_instructions(workspace, global_path=global_instructions_path)
+    )
+    system_prompt = build_system_prompt(DEFAULT_SYSTEM_PROMPT, loaded_instructions)
     initial_messages = [ChatMessage(role=MessageRole.SYSTEM, content=system_prompt)]
     had_error = False
     last_breaker_reason: BreakerReason | None = None
@@ -673,6 +680,7 @@ def _cmd_run(
                     search_mode=search_mode,
                     compact_at_tokens=args.compact_at_tokens,
                     git_enabled=active_git is not None,
+                    instructions_sources=[source for source, _ in loaded_instructions],
                 )
 
                 while True:
@@ -945,6 +953,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-check",
         action="store_true",
         help="Disable built-in post-edit syntax checks.",
+    )
+    run_parser.add_argument(
+        "--no-instructions",
+        action="store_true",
+        help="Skip loading ~/.solis/AGENTS.md and workspace AGENTS.md.",
     )
     run_parser.add_argument(
         "--ask-search",

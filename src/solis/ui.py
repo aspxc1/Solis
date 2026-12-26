@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Literal, TextIO
 
@@ -92,10 +92,13 @@ class SessionUI:
         search_mode: str,
         compact_at_tokens: int | None,
         git_enabled: bool = False,
+        instructions_sources: Sequence[str] = (),
     ) -> None:
         if self._console is None:
             self._out.write("Solis\n")
             self._out.write(f"Run: {run_id} | Model: {model} | Workspace: {workspace}\n")
+            if instructions_sources:
+                self._out.write(f"Instructions: {', '.join(instructions_sources)}\n")
             self._out.write("Commands: /compact, /status, /exit\n")
             self._out.flush()
             return
@@ -124,6 +127,8 @@ class SessionUI:
         ]
         if git_enabled:
             runtime_parts.append("git on")
+        if instructions_sources:
+            runtime_parts.append(f"rules {'+'.join(instructions_sources)}")
         if compact_at_tokens is not None:
             runtime_parts.append(f"compact {compact_at_tokens}")
         runtime_text = " · ".join(runtime_parts)
