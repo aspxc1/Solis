@@ -1,13 +1,6 @@
 # Solis
 
-```text
-          │          ███████╗ ██████╗ ██╗     ██╗███████╗
-      ╲  ▄█▄  ╱      ██╔════╝██╔═══██╗██║     ██║██╔════╝
-    ─  ▄█████▄  ─    ███████╗██║   ██║██║     ██║███████╗
-   ─── ███████ ───   ╚════██║██║   ██║██║     ██║╚════██║
-  ═════════════════  ███████║╚██████╔╝███████╗██║███████║
-    ─── ═════ ───    ╚══════╝ ╚═════╝ ╚══════╝╚═╝╚══════╝
-```
+![Solis](assets/solis-banner.svg)
 
 A hardened Docker coding-agent runtime, provider-hardened OpenAI-compatible client, interactive multi-turn CLI (`solis`), tool policy gate, host-mediated search and package installs, two-stage context compaction, circuit breakers, and SQLite WAL trace store built in Python 3.12+ and Docker.
 
