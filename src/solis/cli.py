@@ -34,22 +34,7 @@ from solis.runtime.web_search import (
     TavilySearchProvider,
     WebSearchProvider,
 )
-from solis.runtime.workspace_sync import (
-    MAX_WORKSPACE_BYTES as MAX_WORKSPACE_BYTES,
-)
-from solis.runtime.workspace_sync import (
-    MAX_WORKSPACE_FILES as MAX_WORKSPACE_FILES,
-)
-from solis.runtime.workspace_sync import (
-    LiveHostSyncer,
-    collect_workspace_files,
-)
-from solis.runtime.workspace_sync import (
-    SyncSummary as SyncSummary,
-)
-from solis.runtime.workspace_sync import (
-    sync_workspace_files as sync_workspace_files,
-)
+from solis.runtime.workspace_sync import LiveHostSyncer, collect_workspace_files
 from solis.types import (
     BreakerConfig,
     BreakerReason,
