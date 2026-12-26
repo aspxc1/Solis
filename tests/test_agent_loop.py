@@ -7,15 +7,17 @@ from solis.llm import ContextOverflowError, ScriptedMockLLMClient
 from solis.runtime.agent_loop import (
     AgentLoop,
     AgentLoopConfig,
-    EditFileArgs,
     LoopTurn,
+    make_post_edit_check_hook,
+)
+from solis.runtime.paths import UnsafePathError
+from solis.runtime.tools import (
+    EditFileArgs,
     SearchFilesArgs,
     _handle_edit_file,
     _handle_search_files,
     build_default_registry,
-    make_post_edit_check_hook,
 )
-from solis.runtime.paths import UnsafePathError
 from solis.types import (
     BreakerReason,
     ExecResult,

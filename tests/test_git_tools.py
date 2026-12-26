@@ -8,9 +8,10 @@ import pytest
 
 from fakes import InMemoryFakeSandbox
 from solis.llm import ScriptedMockLLMClient
-from solis.runtime.agent_loop import AgentLoop, build_default_registry
+from solis.runtime.agent_loop import AgentLoop
 from solis.runtime.git_tools import GitToolError, HostGitRunner, is_git_repo_root
 from solis.runtime.policy import ApprovalOutcome, PolicyDecision, ToolPolicy
+from solis.runtime.tools import build_default_registry
 from solis.types import LLMResponse, RunStatus, ToolCall
 
 

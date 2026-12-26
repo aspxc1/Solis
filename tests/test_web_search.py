@@ -7,8 +7,9 @@ import pytest
 
 from fakes import InMemoryFakeSandbox
 from solis.llm import ScriptedMockLLMClient
-from solis.runtime.agent_loop import AgentLoop, build_default_registry
+from solis.runtime.agent_loop import AgentLoop
 from solis.runtime.policy import PolicyDecision, ToolPolicy
+from solis.runtime.tools import build_default_registry
 from solis.runtime.web_search import (
     DEFAULT_MAX_QUERY_CHARS,
     TavilySearchProvider,

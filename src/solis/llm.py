@@ -67,11 +67,11 @@ class CallRecord:
 class ScriptedMockLLMClient:
     def __init__(
         self,
-        responses: Sequence[LLMResponse | Exception],
+        responses: Sequence[LLMResponse | BaseException],
         *,
         default_model: str = "mock-model",
     ) -> None:
-        self._responses: list[LLMResponse | Exception] = list(responses)
+        self._responses: list[LLMResponse | BaseException] = list(responses)
         self._cursor = 0
         self.default_model = default_model
         self.calls: list[CallRecord] = []
@@ -101,7 +101,7 @@ class ScriptedMockLLMClient:
 
         item = self._responses[self._cursor]
         self._cursor += 1
-        if isinstance(item, Exception):
+        if isinstance(item, BaseException):
             raise item
 
         resolved_model = item.model or model or self.default_model

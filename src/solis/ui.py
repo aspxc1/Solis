@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 from collections.abc import Callable, Sequence
 from pathlib import Path
@@ -15,7 +16,7 @@ from rich.text import Text
 
 from solis.runtime.agent_loop import LoopTurn
 from solis.runtime.compaction import CompactionEvent
-from solis.types import ToolCall
+from solis.types import TokenUsage, ToolCall, ToolResult
 
 SOLAR_GRADIENT: tuple[str, ...] = (
     "#FFD166",
@@ -46,6 +47,70 @@ _WORDMARK_LINES: tuple[str, ...] = (
     "╚══════╝ ╚═════╝ ╚══════╝╚═╝╚══════╝",
 )
 _FULL_BANNER_MIN_WIDTH = 68
+_PREVIEW_MAX_CHARS = 160
+
+
+def _clip_single_line(text: str, max_chars: int = 60) -> str:
+    single_line = " ".join(text.split())
+    if len(single_line) <= max_chars:
+        return single_line
+    return f"{single_line[:max_chars]}..."
+
+
+def format_preview(text: str) -> str:
+    return _clip_single_line(text, _PREVIEW_MAX_CHARS)
+
+
+def format_tool_target(call: ToolCall) -> str:
+    if call.name in {"read_file", "write_file", "edit_file", "list_files"}:
+        return str(call.arguments.get("path", "."))
+    if call.name == "search_files":
+        pattern = repr(call.arguments.get("pattern", ""))
+        raw_path = call.arguments.get("path")
+        if raw_path and raw_path != ".":
+            return f"{pattern}, path={raw_path}"
+        return pattern
+    if call.name in {"run_command", "web_search"}:
+        key = "command" if call.name == "run_command" else "query"
+        return json.dumps(_clip_single_line(str(call.arguments.get(key, ""))))
+    if call.name == "request_package":
+        manager = str(call.arguments.get("manager", "pip"))
+        raw_pkgs = call.arguments.get("packages")
+        pkgs = (
+            ", ".join(str(p) for p in raw_pkgs)
+            if isinstance(raw_pkgs, list)
+            else str(raw_pkgs or "")
+        )
+        label = f"{manager}: {pkgs}"
+        reason = call.arguments.get("reason")
+        if isinstance(reason, str) and reason.strip():
+            label = f'{label} — "{" ".join(reason.split())}"'
+        return label
+    if call.name == "git_read":
+        action = str(call.arguments.get("action", "status"))
+        extra: list[str] = []
+        if call.arguments.get("staged"):
+            extra.append("staged")
+        if call.arguments.get("ref"):
+            extra.append(str(call.arguments["ref"]))
+        if call.arguments.get("path"):
+            extra.append(str(call.arguments["path"]))
+        return f"{action} {' '.join(extra)}".strip()
+    if call.name == "git_commit":
+        raw_paths = call.arguments.get("paths")
+        paths_text = (
+            ", ".join(str(p) for p in raw_paths)
+            if isinstance(raw_paths, list)
+            else str(raw_paths or "")
+        )
+        message = _clip_single_line(str(call.arguments.get("message", "")))
+        return f'{paths_text} — "{message}"'
+    if call.name == "git_branch":
+        return f"{call.arguments.get('action', '')} {call.arguments.get('name', '')}".strip()
+    if call.name == "git_push":
+        branch = call.arguments.get("branch")
+        return f"origin/{branch}" if branch else "origin"
+    return format_preview(json.dumps(call.arguments, sort_keys=True))
 
 
 def shorten_workspace_path(workspace: Path) -> str:
@@ -162,87 +227,76 @@ class SessionUI:
         self._console.print(Text("\nsolis › ", style=f"bold {SOLAR_GRADIENT[2]}"), end="")
         self._out.flush()
 
+    def _render_verbose_details(
+        self,
+        *,
+        usage: TokenUsage | None,
+        content: str | None,
+        result: ToolResult | None,
+        preview_fn: Callable[[str], str],
+    ) -> None:
+        lines: list[str] = []
+        if usage is not None:
+            lines.append(f"    tokens: {usage.prompt_tokens}+{usage.completion_tokens}")
+        if content:
+            lines.append(f"    text: {preview_fn(content)}")
+        if result is not None:
+            lines.append(f"    output: {preview_fn(result.output)}")
+        for line in lines:
+            if self._console is None:
+                self._out.write(f"{line}\n")
+            else:
+                self._console.print(Text(line, style="dim"))
+
     def render_turn(
         self,
         turn: LoopTurn,
         *,
         verbose: bool,
         sync_notes: dict[str, str],
-        format_target: Callable[[ToolCall], str],
-        format_preview: Callable[[str], str],
+        format_target: Callable[[ToolCall], str] = format_tool_target,
+        format_preview: Callable[[str], str] = format_preview,
     ) -> None:
         elapsed = f"{turn.response.latency_ms / 1000.0:.1f}s"
         usage = turn.response.usage
 
-        if self._console is None:
-            if not turn.tool_calls:
-                if not turn.response.raw_tool_call_errors:
-                    return
-                self._out.write(
-                    f"[{turn.step_index}] ERR: malformed tool call ({elapsed})\n"
-                )
-                if verbose:
-                    if usage is not None:
-                        self._out.write(
-                            f"    tokens: {usage.prompt_tokens}+{usage.completion_tokens}\n"
-                        )
-                    if turn.response.content:
-                        self._out.write(
-                            f"    text: {format_preview(turn.response.content)}\n"
-                        )
-            else:
-                call = turn.tool_calls[0]
-                res = turn.tool_results[0] if turn.tool_results else None
-                target = format_target(call)
-                label = f"{call.name}({target})" if target else call.name
-                outcome = "ERR" if (res is not None and res.is_error) else "OK"
-                note = sync_notes.get(call.id)
-                suffix = f", {note}" if note else ""
-                self._out.write(
-                    f"[{turn.step_index}] {label} -> {outcome}{suffix} ({elapsed})\n"
-                )
-                if verbose:
-                    if usage is not None:
-                        self._out.write(
-                            f"    tokens: {usage.prompt_tokens}+{usage.completion_tokens}\n"
-                        )
-                    if turn.response.content:
-                        self._out.write(
-                            f"    text: {format_preview(turn.response.content)}\n"
-                        )
-                    if res is not None:
-                        self._out.write(f"    output: {format_preview(res.output)}\n")
-            self._out.flush()
-            return
-
         if not turn.tool_calls:
             if not turn.response.raw_tool_call_errors:
                 return
-            line = Text()
-            line.append(f"[{turn.step_index}] ", style="dim")
-            line.append("ERR", style="bold red")
-            line.append(": malformed tool call ", style="dim")
-            line.append(f"({elapsed})", style="dim")
-            self._console.print(line)
+            if self._console is None:
+                self._out.write(
+                    f"[{turn.step_index}] ERR: malformed tool call ({elapsed})\n"
+                )
+            else:
+                line = Text()
+                line.append(f"[{turn.step_index}] ", style="dim")
+                line.append("ERR", style="bold red")
+                line.append(f": malformed tool call ({elapsed})", style="dim")
+                self._console.print(line)
             if verbose:
-                if usage is not None:
-                    self._console.print(
-                        Text(
-                            f"    tokens: {usage.prompt_tokens}+{usage.completion_tokens}",
-                            style="dim",
-                        )
-                    )
-                if turn.response.content:
-                    self._console.print(
-                        Text(f"    text: {format_preview(turn.response.content)}", style="dim")
-                    )
-        else:
-            call = turn.tool_calls[0]
-            res = turn.tool_results[0] if turn.tool_results else None
-            target = format_target(call)
-            is_err = res is not None and res.is_error
-            note = sync_notes.get(call.id)
+                self._render_verbose_details(
+                    usage=usage,
+                    content=turn.response.content,
+                    result=None,
+                    preview_fn=format_preview,
+                )
+            self._out.flush()
+            return
 
+        call = turn.tool_calls[0]
+        res = turn.tool_results[0] if turn.tool_results else None
+        target = format_target(call)
+        is_err = res is not None and res.is_error
+        note = sync_notes.get(call.id)
+
+        if self._console is None:
+            label = f"{call.name}({target})" if target else call.name
+            outcome = "ERR" if is_err else "OK"
+            suffix = f", {note}" if note else ""
+            self._out.write(
+                f"[{turn.step_index}] {label} -> {outcome}{suffix} ({elapsed})\n"
+            )
+        else:
             line = Text()
             line.append(f"[{turn.step_index}] ", style="dim")
             line.append(call.name, style="bold")
@@ -254,22 +308,13 @@ class SessionUI:
                 line.append(f", {note}", style="cyan")
             line.append(f" ({elapsed})", style="dim")
             self._console.print(line)
-            if verbose:
-                if usage is not None:
-                    self._console.print(
-                        Text(
-                            f"    tokens: {usage.prompt_tokens}+{usage.completion_tokens}",
-                            style="dim",
-                        )
-                    )
-                if turn.response.content:
-                    self._console.print(
-                        Text(f"    text: {format_preview(turn.response.content)}", style="dim")
-                    )
-                if res is not None:
-                    self._console.print(
-                        Text(f"    output: {format_preview(res.output)}", style="dim")
-                    )
+        if verbose:
+            self._render_verbose_details(
+                usage=usage,
+                content=turn.response.content,
+                result=res,
+                preview_fn=format_preview,
+            )
         self._out.flush()
 
     def render_compaction(self, event: CompactionEvent) -> None:

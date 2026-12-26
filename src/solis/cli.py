@@ -3,14 +3,12 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import subprocess
 import sys
 import uuid
 from collections.abc import Sequence
-from dataclasses import dataclass
 from datetime import UTC, datetime
-from pathlib import Path, PurePosixPath
-from typing import TextIO
+from pathlib import Path
+from typing import Literal, TextIO
 
 from docker.errors import DockerException
 
@@ -18,29 +16,39 @@ from solis.llm import LLMClient, OpenAICompatibleClient
 from solis.runtime.agent_loop import (
     AgentLoop,
     AgentLoopConfig,
+    AgentSession,
     LoopTurn,
-    PostToolHook,
-    build_default_registry,
     make_post_edit_check_hook,
 )
 from solis.runtime.breakers import CircuitBreaker
 from solis.runtime.compaction import CompactionEvent
 from solis.runtime.git_tools import GIT_WRITE_TOOLS, HostGitRunner, is_git_repo_root
 from solis.runtime.instructions import build_system_prompt, load_project_instructions
-from solis.runtime.paths import (
-    PROTECTED_WORKSPACE_DIRS,
-    UnsafePathError,
-    is_env_filename,
-    normalize_workspace_path,
-    validate_writable_workspace_path,
-)
+from solis.runtime.paths import UnsafePathError
 from solis.runtime.policy import PolicyDecision, ToolPolicy, make_cli_approver
 from solis.runtime.sandbox import DockerSandbox, SandboxProtocol, prune_orphans
+from solis.runtime.tools import build_default_registry
 from solis.runtime.trace_store import TraceStore
 from solis.runtime.web_search import (
     DEFAULT_TAVILY_API_KEY_ENV,
     TavilySearchProvider,
     WebSearchProvider,
+)
+from solis.runtime.workspace_sync import (
+    MAX_WORKSPACE_BYTES as MAX_WORKSPACE_BYTES,
+)
+from solis.runtime.workspace_sync import (
+    MAX_WORKSPACE_FILES as MAX_WORKSPACE_FILES,
+)
+from solis.runtime.workspace_sync import (
+    LiveHostSyncer,
+    collect_workspace_files,
+)
+from solis.runtime.workspace_sync import (
+    SyncSummary as SyncSummary,
+)
+from solis.runtime.workspace_sync import (
+    sync_workspace_files as sync_workspace_files,
 )
 from solis.types import (
     BreakerConfig,
@@ -50,17 +58,13 @@ from solis.types import (
     RunRecord,
     RunStatus,
     StepRecord,
-    ToolCall,
-    ToolResult,
 )
-from solis.ui import SessionUI
+from solis.ui import SessionUI, format_preview, format_tool_target
 
 _HARNESS_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_DB_PATH = _HARNESS_ROOT / ".runtime_data" / "traces.db"
 DEFAULT_WORKSPACES_DIR = _HARNESS_ROOT / ".runtime_data" / "workspaces"
 DEFAULT_ENV_FILE = _HARNESS_ROOT / ".env"
-MAX_WORKSPACE_FILES = 10_000
-MAX_WORKSPACE_BYTES = 250 * 1024 * 1024
 DEFAULT_API_KEY_ENV = "OPENAI_API_KEY"
 DEFAULT_MODEL_ENV = "SOLIS_MODEL"
 DEFAULT_BASE_URL_ENV = "OPENAI_BASE_URL"
@@ -82,34 +86,6 @@ DEFAULT_POST_EDIT_CHECKS: dict[str, list[str]] = {
     ],
     ".json": ["python", "-m", "json.tool", "{path}", "/dev/null"],
 }
-FORBIDDEN_SYNC_DIRS: frozenset[str] = PROTECTED_WORKSPACE_DIRS
-CACHE_SKIP_DIRS: frozenset[str] = frozenset(
-    {".venv", "__pycache__", "node_modules", ".pytest_cache", ".mypy_cache", ".ruff_cache"}
-)
-SEED_SKIP_DIRS: frozenset[str] = FORBIDDEN_SYNC_DIRS | CACHE_SKIP_DIRS
-_LIVE_SYNC_SINGLE_FILE_TOOLS: frozenset[str] = frozenset({"write_file", "edit_file"})
-
-_PREVIEW_MAX_CHARS = 160
-
-
-@dataclass(frozen=True)
-class SyncSummary:
-    added: list[str]
-    modified: list[str]
-    deleted: list[str]
-
-    @property
-    def changed_count(self) -> int:
-        return len(self.added) + len(self.modified) + len(self.deleted)
-
-
-def _filter_cache_files(files: dict[str, bytes]) -> dict[str, bytes]:
-    filtered: dict[str, bytes] = {}
-    for path, data in files.items():
-        if any(part in CACHE_SKIP_DIRS for part in PurePosixPath(path).parts[:-1]):
-            continue
-        filtered[path] = data
-    return filtered
 
 
 def load_dotenv(env_path: Path) -> None:
@@ -133,363 +109,39 @@ def load_dotenv(env_path: Path) -> None:
         os.environ.setdefault(key, val)
 
 
-def _require_workspace_dir(root: Path) -> None:
-    if root.is_symlink():
-        raise UnsafePathError(f"Workspace root must not be a symlink: {root}")
-    if not root.exists() or not root.is_dir():
-        raise FileNotFoundError(f"Workspace directory not found: {root}")
-
-
-def _list_git_workspace_paths(root: Path) -> list[str] | None:
-    if not (root / ".git").exists():
-        return None
-    try:
-        proc = subprocess.run(
-            [
-                "git",
-                "-C",
-                str(root),
-                "ls-files",
-                "--cached",
-                "--others",
-                "--exclude-standard",
-                "-z",
-            ],
-            capture_output=True,
-            check=False,
-            timeout=10.0,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return None
-    if proc.returncode != 0:
-        return None
-    paths: list[str] = []
-    for raw in proc.stdout.split(b"\x00"):
-        if not raw:
-            continue
-        try:
-            paths.append(raw.decode("utf-8"))
-        except UnicodeDecodeError:
-            continue
-    return paths
-
-
-def collect_workspace_files(
-    root: Path,
+def _handle_slash_command(
+    user_text: str,
     *,
-    max_files: int = MAX_WORKSPACE_FILES,
-    max_bytes: int = MAX_WORKSPACE_BYTES,
-) -> dict[str, bytes]:
-    _require_workspace_dir(root)
-    git_paths = _list_git_workspace_paths(root)
-    files: dict[str, bytes] = {}
-    total_bytes = 0
-
-    def _add_file(rel_path: str, file_path: Path) -> None:
-        nonlocal total_bytes
-        if len(files) >= max_files:
-            raise ValueError(
-                f"Workspace exceeds {max_files} files — "
-                "pass -w <project-dir> or omit -w for an empty scratch workspace."
-            )
-        file_size = file_path.stat().st_size
-        if total_bytes + file_size > max_bytes:
-            limit_mb = max_bytes // (1024 * 1024)
-            raise ValueError(
-                f"Workspace exceeds {limit_mb} MB — "
-                "pass -w <project-dir> or omit -w for an empty scratch workspace."
-            )
-        files[rel_path] = file_path.read_bytes()
-        total_bytes += file_size
-
-    if git_paths is not None:
-        for raw_rel in sorted(set(git_paths)):
-            try:
-                rel_path = normalize_workspace_path(raw_rel)
-            except UnsafePathError:
-                continue
-            parts = PurePosixPath(rel_path).parts
-            if any(part in SEED_SKIP_DIRS for part in parts[:-1]):
-                continue
-            if is_env_filename(parts[-1]) or any(part.startswith("-") for part in parts):
-                continue
-            cur = root
-            has_symlink = False
-            for part in parts:
-                cur = cur / part
-                if cur.is_symlink():
-                    has_symlink = True
-                    break
-            if has_symlink or not cur.is_file():
-                continue
-            _add_file(rel_path, cur)
-        return files
-
-    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
-        current_dir = Path(dirpath)
-        kept_dirs: list[str] = []
-        for dirname in sorted(dirnames):
-            if dirname in SEED_SKIP_DIRS or dirname.startswith("-"):
-                continue
-            if (current_dir / dirname).is_symlink():
-                continue
-            kept_dirs.append(dirname)
-        dirnames[:] = kept_dirs
-
-        for filename in sorted(filenames):
-            if is_env_filename(filename) or filename.startswith("-"):
-                continue
-            full_path = current_dir / filename
-            if full_path.is_symlink() or not full_path.is_file():
-                continue
-            rel_path = normalize_workspace_path(full_path.relative_to(root).as_posix())
-            _add_file(rel_path, full_path)
-    return files
-
-
-def _validate_sync_target(root: Path, raw_path: str) -> tuple[str, Path]:
-    norm = validate_writable_workspace_path(raw_path)
-    current = root
-    for part in PurePosixPath(norm).parts:
-        current = current / part
-        if current.is_symlink():
-            raise UnsafePathError(f"Refusing to traverse or overwrite symlink: {norm!r}")
-    return norm, current
-
-
-def sync_workspace_files(
-    root: Path,
-    before: dict[str, bytes],
-    after: dict[str, bytes],
-) -> SyncSummary:
-    _require_workspace_dir(root)
-    to_write: list[tuple[str, Path, bytes, bool]] = []
-    to_delete: list[tuple[str, Path]] = []
-
-    for raw_path in sorted(set(before) | set(after)):
-        if before.get(raw_path) == after.get(raw_path):
-            continue
-        norm, target = _validate_sync_target(root, raw_path)
-        if raw_path not in after:
-            to_delete.append((norm, target))
-            continue
-        if target.exists() and target.is_dir():
-            raise UnsafePathError(f"Cannot overwrite directory with file: {norm!r}")
-        parent_cur = root
-        for parent_part in PurePosixPath(norm).parts[:-1]:
-            parent_cur = parent_cur / parent_part
-            if parent_cur.exists() and not parent_cur.is_dir():
-                raise UnsafePathError(f"Parent path is not a directory: {norm!r}")
-        to_write.append((norm, target, after[raw_path], raw_path not in before))
-
-    added: list[str] = []
-    modified: list[str] = []
-    deleted: list[str] = []
-
-    for norm, target, data, is_added in to_write:
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(data)
-        if is_added:
-            added.append(norm)
-        else:
-            modified.append(norm)
-
-    for norm, target in to_delete:
-        if target.exists() and target.is_file() and not target.is_symlink():
-            target.unlink()
-        deleted.append(norm)
-
-    return SyncSummary(added=added, modified=modified, deleted=deleted)
-
-
-def _compute_sync_summary(before: dict[str, bytes], after: dict[str, bytes]) -> SyncSummary:
-    added: list[str] = []
-    modified: list[str] = []
-    deleted: list[str] = []
-    for path in sorted(set(before) | set(after)):
-        if before.get(path) == after.get(path):
-            continue
-        if path not in before:
-            added.append(path)
-        elif path not in after:
-            deleted.append(path)
-        else:
-            modified.append(path)
-    return SyncSummary(added=added, modified=modified, deleted=deleted)
-
-
-def sync_single_file(
-    root: Path,
-    synced_files: dict[str, bytes],
-    raw_path: str,
-    data: bytes,
-) -> SyncSummary:
-    _require_workspace_dir(root)
-    norm, target = _validate_sync_target(root, raw_path)
-    if target.exists() and target.is_dir():
-        raise UnsafePathError(f"Cannot overwrite directory with file: {norm!r}")
-    parent_cur = root
-    for parent_part in PurePosixPath(norm).parts[:-1]:
-        parent_cur = parent_cur / parent_part
-        if parent_cur.exists() and not parent_cur.is_dir():
-            raise UnsafePathError(f"Parent path is not a directory: {norm!r}")
-    if synced_files.get(norm) == data:
-        return SyncSummary(added=[], modified=[], deleted=[])
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_bytes(data)
-    is_added = norm not in synced_files
-    synced_files[norm] = data
-    if is_added:
-        return SyncSummary(added=[norm], modified=[], deleted=[])
-    return SyncSummary(added=[], modified=[norm], deleted=[])
-
-
-class _LiveHostSyncer:
-    def __init__(
-        self,
-        workspace: Path,
-        before_files: dict[str, bytes],
-        *,
-        check_hook: PostToolHook | None,
-    ) -> None:
-        self.workspace = workspace
-        self.before_files = before_files
-        self.synced_files: dict[str, bytes] = dict(before_files)
-        self.check_hook = check_hook
-        self.notes: dict[str, str] = {}
-        self.has_blocked_sync = False
-
-    def post_tool_hook(
-        self,
-        call: ToolCall,
-        result: ToolResult,
-        sb: SandboxProtocol,
-    ) -> ToolResult:
-        updated = self.check_hook(call, result, sb) if self.check_hook is not None else result
-        if updated.is_error:
-            return updated
-        if call.name in _LIVE_SYNC_SINGLE_FILE_TOOLS:
-            raw_path = call.arguments.get("path")
-            if not isinstance(raw_path, str):
-                return updated
-            try:
-                data = sb.read_bytes(raw_path)
-                delta = sync_single_file(self.workspace, self.synced_files, raw_path, data)
-            except UnsafePathError as exc:
-                self.has_blocked_sync = True
-                self.notes[call.id] = "sync blocked"
-                hint = (
-                    f"[host sync blocked: {exc} — remove or avoid the unsafe path "
-                    "so edits can sync to host]"
-                )
-                return updated.model_copy(update={"output": f"{updated.output}\n{hint}"})
-            if delta.changed_count > 0:
-                self.notes[call.id] = "synced"
-            return updated
-        if call.name == "run_command":
-            current_after = _filter_cache_files(sb.export_files())
-            try:
-                delta = sync_workspace_files(self.workspace, self.synced_files, current_after)
-            except UnsafePathError as exc:
-                self.has_blocked_sync = True
-                self.notes[call.id] = "sync blocked"
-                hint = (
-                    f"[host sync blocked: {exc} — remove or undo the unsafe file "
-                    "so edits can sync to host]"
-                )
-                return updated.model_copy(update={"output": f"{updated.output}\n{hint}"})
-            self.synced_files = current_after
-            self.has_blocked_sync = False
-            if delta.changed_count > 0:
-                self.notes[call.id] = (
-                    f"synced +{len(delta.added)} ~{len(delta.modified)} -{len(delta.deleted)}"
-                )
-        return updated
-
-    def finalize(self, sandbox: SandboxProtocol) -> None:
-        if not self.has_blocked_sync:
-            return
-        after_files = _filter_cache_files(sandbox.export_files())
-        sync_workspace_files(self.workspace, self.synced_files, after_files)
-        self.synced_files = after_files
-        self.has_blocked_sync = False
-
-    def pull_host_changes(self, sandbox: SandboxProtocol) -> SyncSummary:
-        current_host = collect_workspace_files(self.workspace)
-        delta = _compute_sync_summary(self.synced_files, current_host)
-        to_push: dict[str, bytes] = {}
-        for path in delta.added + delta.modified:
-            to_push[path] = current_host[path]
-        if to_push:
-            sandbox.seed_files(to_push)
-        for path in delta.deleted:
-            sandbox.delete_file(path)
-        self.synced_files = current_host
-        return delta
-
-    def net_summary(self) -> SyncSummary:
-        return _compute_sync_summary(self.before_files, self.synced_files)
-
-
-def _format_tool_target(call: ToolCall) -> str:
-    if call.name in {"read_file", "write_file", "edit_file", "list_files"}:
-        return str(call.arguments.get("path", "."))
-    if call.name == "search_files":
-        pattern = repr(call.arguments.get("pattern", ""))
-        raw_path = call.arguments.get("path")
-        if raw_path and raw_path != ".":
-            return f"{pattern}, path={raw_path}"
-        return pattern
-    if call.name == "run_command":
-        cmd = " ".join(str(call.arguments.get("command", "")).split())
-        if len(cmd) > 60:
-            cmd = f"{cmd[:60]}..."
-        return json.dumps(cmd)
-    if call.name == "web_search":
-        query = " ".join(str(call.arguments.get("query", "")).split())
-        if len(query) > 60:
-            query = f"{query[:60]}..."
-        return json.dumps(query)
-    if call.name == "request_package":
-        manager = str(call.arguments.get("manager", "pip"))
-        raw_pkgs = call.arguments.get("packages")
-        if isinstance(raw_pkgs, list):
-            pkgs = ", ".join(str(p) for p in raw_pkgs)
-        else:
-            pkgs = str(raw_pkgs or "")
-        label = f"{manager}: {pkgs}"
-        reason = call.arguments.get("reason")
-        if isinstance(reason, str) and reason.strip():
-            clean_reason = " ".join(reason.split())
-            label = f'{label} — "{clean_reason}"'
-        return label
-    if call.name == "git_read":
-        action = str(call.arguments.get("action", "status"))
-        extra: list[str] = []
-        if call.arguments.get("staged"):
-            extra.append("staged")
-        if call.arguments.get("ref"):
-            extra.append(str(call.arguments["ref"]))
-        if call.arguments.get("path"):
-            extra.append(str(call.arguments["path"]))
-        return f"{action} {' '.join(extra)}".strip()
-    if call.name == "git_commit":
-        raw_paths = call.arguments.get("paths")
-        paths_text = (
-            ", ".join(str(p) for p in raw_paths)
-            if isinstance(raw_paths, list)
-            else str(raw_paths or "")
+    run_id: str,
+    model: str,
+    workspace: Path,
+    session: AgentSession,
+    syncer: LiveHostSyncer,
+    out: TextIO,
+) -> Literal["handled", "exit", "not_command"]:
+    if user_text in {"/exit", "/quit"}:
+        return "exit"
+    if user_text == "/status":
+        net = syncer.net_summary()
+        out.write(f"Run: {run_id} | Model: {model} | Workspace: {workspace}\n")
+        out.write(
+            f"Steps: {session.step_index} | Tokens: {session.total_tokens} "
+            f"(last prompt: {session.last_prompt_tokens}) | "
+            f"Compactions: {len(session.compactions)}\n"
         )
-        message = " ".join(str(call.arguments.get("message", "")).split())
-        if len(message) > 60:
-            message = f"{message[:60]}..."
-        return f'{paths_text} — "{message}"'
-    if call.name == "git_branch":
-        return f"{call.arguments.get('action', '')} {call.arguments.get('name', '')}".strip()
-    if call.name == "git_push":
-        branch = call.arguments.get("branch")
-        return f"origin/{branch}" if branch else "origin"
-    return _format_preview(json.dumps(call.arguments, sort_keys=True))
+        out.write(f"Synced: +{len(net.added)} ~{len(net.modified)} -{len(net.deleted)}\n")
+        out.flush()
+        return "handled"
+    if user_text == "/compact":
+        if session.compact_now() is None:
+            out.write("Nothing old enough to compact.\n")
+            out.flush()
+        return "handled"
+    if user_text.startswith("/"):
+        out.write(f"Unknown command: {user_text}. Available: /compact, /status, /exit\n")
+        out.flush()
+        return "handled"
+    return "not_command"
 
 
 def _cmd_run(
@@ -536,14 +188,9 @@ def _cmd_run(
         err.write(f"{exc}\n")
         return 1
 
-    check_hook = (
-        None if args.no_check else make_post_edit_check_hook(DEFAULT_POST_EDIT_CHECKS)
-    )
-    syncer = _LiveHostSyncer(
-        workspace,
-        before_files,
-        check_hook=check_hook,
-    )
+    check_hook = None if args.no_check else make_post_edit_check_hook(DEFAULT_POST_EDIT_CHECKS)
+    syncer = LiveHostSyncer(workspace, before_files, check_hook=check_hook)
+
     active_search: WebSearchProvider | None
     if web_search is not None:
         active_search = web_search
@@ -571,9 +218,7 @@ def _cmd_run(
         )
 
     registry = build_default_registry(web_search=active_search, git_runner=active_git)
-    search_mode = (
-        "off" if active_search is None else ("ask" if args.ask_search else "on")
-    )
+    search_mode = "off" if active_search is None else ("ask" if args.ask_search else "on")
     stream_in = in_stream if in_stream is not None else sys.stdin
     policy_rules: dict[str, PolicyDecision] = {"request_package": PolicyDecision.ASK}
     if active_git is not None:
@@ -585,7 +230,7 @@ def _cmd_run(
     approver = make_cli_approver(
         in_stream=stream_in,
         out_stream=out,
-        format_target=_format_tool_target,
+        format_target=format_tool_target,
     )
 
     breaker = CircuitBreaker(
@@ -641,13 +286,7 @@ def _cmd_run(
                             error_text=error_text,
                         )
                     )
-                    ui.render_turn(
-                        turn,
-                        verbose=args.verbose,
-                        sync_notes=syncer.notes,
-                        format_target=_format_tool_target,
-                        format_preview=_format_preview,
-                    )
+                    ui.render_turn(turn, verbose=args.verbose, sync_notes=syncer.notes)
 
                 def on_compaction(event: CompactionEvent) -> None:
                     delta = event.prompt_tokens + event.completion_tokens
@@ -695,34 +334,18 @@ def _cmd_run(
                     user_text = raw.strip()
                     if not user_text:
                         continue
-                    if user_text in {"/exit", "/quit"}:
+                    cmd_status = _handle_slash_command(
+                        user_text,
+                        run_id=run_id,
+                        model=model,
+                        workspace=workspace,
+                        session=session,
+                        syncer=syncer,
+                        out=out,
+                    )
+                    if cmd_status == "exit":
                         break
-                    if user_text == "/status":
-                        net = syncer.net_summary()
-                        out.write(
-                            f"Run: {run_id} | Model: {model} | Workspace: {workspace}\n"
-                        )
-                        out.write(
-                            f"Steps: {session.step_index} | Tokens: {session.total_tokens} "
-                            f"(last prompt: {session.last_prompt_tokens}) | "
-                            f"Compactions: {len(session.compactions)}\n"
-                        )
-                        out.write(
-                            f"Synced: +{len(net.added)} ~{len(net.modified)} -{len(net.deleted)}\n"
-                        )
-                        out.flush()
-                        continue
-                    if user_text == "/compact":
-                        if session.compact_now() is None:
-                            out.write("Nothing old enough to compact.\n")
-                            out.flush()
-                        continue
-                    if user_text.startswith("/"):
-                        out.write(
-                            f"Unknown command: {user_text}. "
-                            "Available: /compact, /status, /exit\n"
-                        )
-                        out.flush()
+                    if cmd_status == "handled":
                         continue
 
                     host_delta = syncer.pull_host_changes(active_sandbox)
@@ -786,38 +409,25 @@ def _cmd_run(
                     )
                     return 1
         except DockerException as exc:
-            err.write(
-                f"Docker daemon is not reachable — is Docker Desktop running? ({exc})\n"
-            )
+            err.write(f"Docker daemon is not reachable — is Docker Desktop running? ({exc})\n")
             return 1
 
     net_sync = syncer.net_summary()
-    out.write(
-        f"Run: {run_id} | Steps: {session.step_index} | Tokens: {session.total_tokens}\n"
-    )
+    out.write(f"Run: {run_id} | Steps: {session.step_index} | Tokens: {session.total_tokens}\n")
     if net_sync.changed_count > 0:
+        sync_line = (
+            f"Synced: +{len(net_sync.added)} ~{len(net_sync.modified)} -{len(net_sync.deleted)}"
+        )
         if run_status == RunStatus.COMPLETED:
-            out.write(
-                f"Synced: +{len(net_sync.added)} "
-                f"~{len(net_sync.modified)} -{len(net_sync.deleted)}\n"
-            )
+            out.write(f"{sync_line}\n")
         else:
             out.write(
-                f"Synced: +{len(net_sync.added)} "
-                f"~{len(net_sync.modified)} -{len(net_sync.deleted)} "
-                "(partial edits already on host — run "
+                f"{sync_line} (partial edits already on host — run "
                 f"'git diff' or 'solis show {run_id}' to inspect)\n"
             )
 
     out.flush()
     return 0 if run_status == RunStatus.COMPLETED else 1
-
-
-def _format_preview(text: str) -> str:
-    single_line = " ".join(text.split())
-    if len(single_line) <= _PREVIEW_MAX_CHARS:
-        return single_line
-    return f"{single_line[:_PREVIEW_MAX_CHARS]}..."
 
 
 def _cmd_list(args: argparse.Namespace, *, out: TextIO) -> int:
@@ -828,11 +438,10 @@ def _cmd_list(args: argparse.Namespace, *, out: TextIO) -> int:
         out.write("No runs found.\n")
         return 0
 
-    header = (
+    out.write(
         f"{'RUN_ID':<20} {'STATUS':<16} {'BREAKER':<24} "
         f"{'MODEL':<24} {'TOKENS':>8}  STARTED_AT\n"
     )
-    out.write(header)
     for run in runs:
         breaker = run.breaker_reason.value if run.breaker_reason is not None else "-"
         out.write(
@@ -874,8 +483,7 @@ def _cmd_show(args: argparse.Namespace, *, out: TextIO, err: TextIO) -> int:
                 out.write(f"    call: {call.name}({args_json})\n")
             for result in step.tool_results:
                 tag = "[ERR]" if result.is_error else "[OK]"
-                preview = _format_preview(result.output)
-                out.write(f"    result {tag} {result.tool_name}: {preview}\n")
+                out.write(f"    result {tag} {result.tool_name}: {format_preview(result.output)}\n")
             if step.error_text is not None:
                 out.write(f"    error: {step.error_text}\n")
     return 0

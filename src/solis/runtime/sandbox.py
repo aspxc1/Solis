@@ -45,7 +45,7 @@ _EXIT_WRONG_TYPE = 12
 _HARD_TIMEOUT_GRACE_S = 5.0
 _BUILD_ERROR_MAX_CHARS = 600
 
-_CHECK_PATH_SCRIPT = """
+_WALK_PATH_SNIPPET = """
 import os, sys
 root, rel = sys.argv[1], sys.argv[2]
 if os.path.islink(root):
@@ -56,20 +56,15 @@ if rel != ".":
         cur = os.path.join(cur, part)
         if os.path.islink(cur):
             sys.exit(10)
+"""
+
+_CHECK_PATH_SCRIPT = _WALK_PATH_SNIPPET + """
 if not os.path.exists(cur):
     sys.exit(11)
 """
 
-_READ_FILE_SCRIPT = """
-import base64, os, sys
-root, rel = sys.argv[1], sys.argv[2]
-if os.path.islink(root):
-    sys.exit(10)
-cur = root
-for part in rel.split("/"):
-    cur = os.path.join(cur, part)
-    if os.path.islink(cur):
-        sys.exit(10)
+_READ_FILE_SCRIPT = _WALK_PATH_SNIPPET + """
+import base64
 if not os.path.exists(cur):
     sys.exit(11)
 if os.path.isdir(cur):
@@ -78,16 +73,9 @@ with open(cur, "rb") as f:
     sys.stdout.write(base64.b64encode(f.read()).decode("ascii"))
 """
 
-_WRITE_FILE_SCRIPT = """
-import base64, os, sys
-root, rel, payload = sys.argv[1], sys.argv[2], sys.argv[3]
-if os.path.islink(root):
-    sys.exit(10)
-cur = root
-for part in rel.split("/"):
-    cur = os.path.join(cur, part)
-    if os.path.islink(cur):
-        sys.exit(10)
+_WRITE_FILE_SCRIPT = _WALK_PATH_SNIPPET + """
+import base64
+payload = sys.argv[3]
 if os.path.isdir(cur):
     sys.exit(12)
 parent = os.path.dirname(cur)
@@ -97,16 +85,7 @@ with open(cur, "wb") as f:
     f.write(base64.b64decode(payload))
 """
 
-_DELETE_FILE_SCRIPT = """
-import os, sys
-root, rel = sys.argv[1], sys.argv[2]
-if os.path.islink(root):
-    sys.exit(10)
-cur = root
-for part in rel.split("/"):
-    cur = os.path.join(cur, part)
-    if os.path.islink(cur):
-        sys.exit(10)
+_DELETE_FILE_SCRIPT = _WALK_PATH_SNIPPET + """
 if not os.path.exists(cur):
     sys.exit(0)
 if os.path.isdir(cur):
@@ -114,17 +93,8 @@ if os.path.isdir(cur):
 os.unlink(cur)
 """
 
-_LIST_FILES_SCRIPT = """
-import json, os, sys
-root, rel = sys.argv[1], sys.argv[2]
-if os.path.islink(root):
-    sys.exit(10)
-cur = root
-if rel != ".":
-    for part in rel.split("/"):
-        cur = os.path.join(cur, part)
-        if os.path.islink(cur):
-            sys.exit(10)
+_LIST_FILES_SCRIPT = _WALK_PATH_SNIPPET + """
+import json
 if not os.path.exists(cur):
     sys.exit(11)
 if not os.path.isdir(cur):
@@ -139,6 +109,11 @@ for dirpath, dirnames, filenames in os.walk(cur, followlinks=False):
         found.append(os.path.relpath(full, root).replace(os.sep, "/"))
 sys.stdout.write(json.dumps(sorted(found)))
 """
+
+
+def _format_build_error(manager: PackageManager, packages: Sequence[str], detail: str) -> str:
+    clipped = detail[-_BUILD_ERROR_MAX_CHARS:] if len(detail) > _BUILD_ERROR_MAX_CHARS else detail
+    return f"Package install failed ({manager}: {', '.join(packages)}): {clipped}"
 
 
 def _default_docker_client() -> Any:
@@ -506,24 +481,41 @@ class DockerSandbox:
                     files[rel_path] = extracted.read()
         return files
 
-    def read_bytes(self, path: str) -> bytes:
-        self._require_started()
-        norm = normalize_workspace_path(path)
+    def _run_fs_script(
+        self,
+        op: str,
+        script: str,
+        args: list[str],
+        *,
+        norm: str,
+        wrong_type_exc: type[Exception] = IsADirectoryError,
+    ) -> str:
         res = self._exec_raw(
-            ["python", "-c", _READ_FILE_SCRIPT, WORKSPACE_DIR, norm],
+            ["python", "-c", script, *args],
             timeout_s=self.config.default_timeout_s,
             max_output_bytes=None,
             check_oom=False,
         )
         if res.exit_code == _EXIT_SYMLINK:
-            raise UnsafePathError(f"Symlink rejected while reading {norm!r}")
+            raise UnsafePathError(f"Symlink rejected in {op}({norm!r})")
         if res.exit_code == _EXIT_NOT_FOUND:
             raise FileNotFoundError(norm)
         if res.exit_code == _EXIT_WRONG_TYPE:
-            raise IsADirectoryError(norm)
+            raise wrong_type_exc(norm)
         if res.exit_code != 0:
-            raise SandboxError(f"read_file({norm!r}) failed ({res.exit_code}): {res.stderr}")
-        return base64.b64decode(res.stdout.encode("ascii"))
+            raise SandboxError(f"{op}({norm!r}) failed ({res.exit_code}): {res.stderr}")
+        return res.stdout
+
+    def read_bytes(self, path: str) -> bytes:
+        self._require_started()
+        norm = normalize_workspace_path(path)
+        stdout = self._run_fs_script(
+            "read_file",
+            _READ_FILE_SCRIPT,
+            [WORKSPACE_DIR, norm],
+            norm=norm,
+        )
+        return base64.b64decode(stdout.encode("ascii"))
 
     def read_file(
         self,
@@ -540,56 +532,29 @@ class DockerSandbox:
         self._require_started()
         norm = normalize_workspace_path(path)
         payload = base64.b64encode(content.encode("utf-8")).decode("ascii")
-
-        res = self._exec_raw(
-            ["python", "-c", _WRITE_FILE_SCRIPT, WORKSPACE_DIR, norm, payload],
-            timeout_s=self.config.default_timeout_s,
-            max_output_bytes=None,
-            check_oom=False,
+        self._run_fs_script(
+            "write_file",
+            _WRITE_FILE_SCRIPT,
+            [WORKSPACE_DIR, norm, payload],
+            norm=norm,
         )
-        if res.exit_code == _EXIT_SYMLINK:
-            raise UnsafePathError(f"Symlink rejected while writing {norm!r}")
-        if res.exit_code == _EXIT_WRONG_TYPE:
-            raise IsADirectoryError(norm)
-        if res.exit_code != 0:
-            raise SandboxError(f"write_file({norm!r}) failed ({res.exit_code}): {res.stderr}")
 
     def delete_file(self, path: str) -> None:
         self._require_started()
         norm = normalize_workspace_path(path)
-        res = self._exec_raw(
-            ["python", "-c", _DELETE_FILE_SCRIPT, WORKSPACE_DIR, norm],
-            timeout_s=self.config.default_timeout_s,
-            max_output_bytes=None,
-            check_oom=False,
-        )
-        if res.exit_code == _EXIT_SYMLINK:
-            raise UnsafePathError(f"Symlink rejected while deleting {norm!r}")
-        if res.exit_code == _EXIT_WRONG_TYPE:
-            raise IsADirectoryError(norm)
-        if res.exit_code != 0:
-            raise SandboxError(f"delete_file({norm!r}) failed ({res.exit_code}): {res.stderr}")
+        self._run_fs_script("delete_file", _DELETE_FILE_SCRIPT, [WORKSPACE_DIR, norm], norm=norm)
 
     def list_files(self, path: str = ".") -> list[str]:
         self._require_started()
         norm = normalize_workspace_path(path, allow_root=True)
-
-        res = self._exec_raw(
-            ["python", "-c", _LIST_FILES_SCRIPT, WORKSPACE_DIR, norm],
-            timeout_s=self.config.default_timeout_s,
-            max_output_bytes=None,
-            check_oom=False,
+        stdout = self._run_fs_script(
+            "list_files",
+            _LIST_FILES_SCRIPT,
+            [WORKSPACE_DIR, norm],
+            norm=norm,
+            wrong_type_exc=NotADirectoryError,
         )
-        if res.exit_code == _EXIT_SYMLINK:
-            raise UnsafePathError(f"Symlink rejected while listing {norm!r}")
-        if res.exit_code == _EXIT_NOT_FOUND:
-            raise FileNotFoundError(norm)
-        if res.exit_code == _EXIT_WRONG_TYPE:
-            raise NotADirectoryError(norm)
-        if res.exit_code != 0:
-            raise SandboxError(f"list_files({norm!r}) failed ({res.exit_code}): {res.stderr}")
-
-        parsed: object = json.loads(res.stdout)
+        parsed: object = json.loads(stdout)
         if not isinstance(parsed, list):
             raise SandboxError("list_files helper returned non-list payload")
         return [str(item) for item in parsed]
@@ -609,22 +574,12 @@ class DockerSandbox:
             raise ValueError(f"max_results must be >= 1, got {max_results}")
         norm = normalize_workspace_path(path, allow_root=True)
         clean_glob = _validate_search_glob(glob) if glob is not None else None
-
-        check_res = self._exec_raw(
-            ["python", "-c", _CHECK_PATH_SCRIPT, WORKSPACE_DIR, norm],
-            timeout_s=self.config.default_timeout_s,
-            max_output_bytes=None,
-            check_oom=False,
+        self._run_fs_script(
+            "search_files path check",
+            _CHECK_PATH_SCRIPT,
+            [WORKSPACE_DIR, norm],
+            norm=norm,
         )
-        if check_res.exit_code == _EXIT_SYMLINK:
-            raise UnsafePathError(f"Symlink rejected while searching {norm!r}")
-        if check_res.exit_code == _EXIT_NOT_FOUND:
-            raise FileNotFoundError(norm)
-        if check_res.exit_code != 0:
-            raise SandboxError(
-                f"search_files path check for {norm!r} failed ({check_res.exit_code}): "
-                f"{check_res.stderr}"
-            )
 
         argv = [
             "rg",
@@ -735,18 +690,9 @@ class DockerSandbox:
                     if isinstance(text, str) and text.strip():
                         chunks.append(text.strip())
             detail = "\n".join(chunks) or str(exc)
-            if len(detail) > _BUILD_ERROR_MAX_CHARS:
-                detail = detail[-_BUILD_ERROR_MAX_CHARS:]
-            raise SandboxError(
-                f"Package install failed ({manager}: {', '.join(validated)}): {detail}"
-            ) from exc
+            raise SandboxError(_format_build_error(manager, validated, detail)) from exc
         except APIError as exc:
-            detail = str(exc)
-            if len(detail) > _BUILD_ERROR_MAX_CHARS:
-                detail = detail[-_BUILD_ERROR_MAX_CHARS:]
-            raise SandboxError(
-                f"Package install failed ({manager}: {', '.join(validated)}): {detail}"
-            ) from exc
+            raise SandboxError(_format_build_error(manager, validated, str(exc))) from exc
 
         new_image_id = str(new_image.id)
         self._ephemeral_images.append(new_image_id)

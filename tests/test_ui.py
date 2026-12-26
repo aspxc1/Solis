@@ -82,8 +82,6 @@ def test_session_ui_plain_fallback_has_no_ansi() -> None:
         turn,
         verbose=False,
         sync_notes={"c1": "synced"},
-        format_target=lambda call: str(call.arguments.get("path", "")),
-        format_preview=lambda text: text,
     )
     ui.render_notice("[stopped: max_steps]", tone="error")
 
@@ -116,8 +114,6 @@ def test_session_ui_rich_turn_escapes_brackets_safely() -> None:
         turn,
         verbose=True,
         sync_notes={},
-        format_target=lambda c: str(c.arguments.get("pattern", "")),
-        format_preview=lambda text: text,
     )
     rendered = out.getvalue()
     assert "[red]literal[/red]" in rendered
