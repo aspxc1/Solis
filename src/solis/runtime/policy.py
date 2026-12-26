@@ -8,7 +8,9 @@ from typing import TextIO
 
 from solis.types import ToolCall
 
-DEFAULT_NEVER_SESSION_ALLOW: frozenset[str] = frozenset({"request_package"})
+DEFAULT_NEVER_SESSION_ALLOW: frozenset[str] = frozenset(
+    {"request_package", "git_commit", "git_branch", "git_push"}
+)
 
 
 class PolicyDecision(StrEnum):

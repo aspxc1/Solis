@@ -91,6 +91,7 @@ class SessionUI:
         checks_enabled: bool,
         search_mode: str,
         compact_at_tokens: int | None,
+        git_enabled: bool = False,
     ) -> None:
         if self._console is None:
             self._out.write("Solis\n")
@@ -121,6 +122,8 @@ class SessionUI:
             f"checks {'on' if checks_enabled else 'off'}",
             f"search {search_mode}",
         ]
+        if git_enabled:
+            runtime_parts.append("git on")
         if compact_at_tokens is not None:
             runtime_parts.append(f"compact {compact_at_tokens}")
         runtime_text = " · ".join(runtime_parts)

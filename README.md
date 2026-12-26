@@ -1,5 +1,14 @@
 # Solis
 
+```text
+          │          ███████╗ ██████╗ ██╗     ██╗███████╗
+      ╲  ▄█▄  ╱      ██╔════╝██╔═══██╗██║     ██║██╔════╝
+    ─  ▄█████▄  ─    ███████╗██║   ██║██║     ██║███████╗
+   ─── ███████ ───   ╚════██║██║   ██║██║     ██║╚════██║
+  ═════════════════  ███████║╚██████╔╝███████╗██║███████║
+    ─── ═════ ───    ╚══════╝ ╚═════╝ ╚══════╝╚═╝╚══════╝
+```
+
 A hardened Docker coding-agent runtime, provider-hardened OpenAI-compatible client, interactive multi-turn CLI (`solis`), tool policy gate, host-mediated search and package installs, two-stage context compaction, circuit breakers, and SQLite WAL trace store built in Python 3.12+ and Docker.
 
 ## Repository Overview
@@ -10,9 +19,10 @@ A hardened Docker coding-agent runtime, provider-hardened OpenAI-compatible clie
 - `src/solis/runtime/`:
   - `paths.py`: Workspace path normalization, `.git/` and `.env*` write guards, symlink/leading-dash rejection, and streaming tar/gzip validation.
   - `sandbox.py`: `SandboxProtocol`, hardened `DockerSandbox` (`network_mode="none"`, `read_only=True` rootfs, per-run labeled named volume, UID `1000`, `tmpfs /tmp` `noexec,nosuid`, `ripgrep` search, streamed bounded output, two-tier timeouts, cgroups v2 OOM detection, derived ephemeral package images with spawn-first container swaps, and orphan pruning including managed images).
-  - `agent_loop.py`: Declarative `ToolRegistry` with 7 built-in tools (`read_file`, `write_file`, `edit_file`, `list_files`, `search_files`, `run_command`, `request_package`) plus optional `web_search` when `TAVILY_API_KEY` is configured; single-tool-per-turn `AgentLoop` and multi-turn `AgentSession` with live `on_turn` / `on_compaction` callbacks, policy hooks, and suffix-based `make_post_edit_check_hook`.
+  - `agent_loop.py`: Declarative `ToolRegistry` with 7 built-in tools (`read_file`, `write_file`, `edit_file`, `list_files`, `search_files`, `run_command`, `request_package`), optional `web_search` when `TAVILY_API_KEY` is configured, and optional host-mediated git tools (`git_read`, `git_commit`, `git_branch`, `git_push`) when the workspace is a git repository root; single-tool-per-turn `AgentLoop` and multi-turn `AgentSession` with live `on_turn` / `on_compaction` callbacks, policy hooks, and suffix-based `make_post_edit_check_hook`.
+  - `git_tools.py`: Structured host-mediated git operations (`is_git_repo_root`, `HostGitRunner`) with bounded read output, explicit-path commits, branch switching with sandbox resync, origin-only non-force pushes, and blocked-sync guards.
   - `compaction.py`: Two-stage batch context compaction (Stage 1 clears old tool outputs; Stage 2 summarizes older turns into a single handoff message) while preserving raw history in SQLite.
-  - `policy.py`: Pluggable `ToolPolicy` (`ALLOW`, `DENY`, `ASK`), interactive CLI approver (`[y/N/a]`, or `[y/N]` for `request_package`), and `DEFAULT_NEVER_SESSION_ALLOW = {"request_package"}`.
+  - `policy.py`: Pluggable `ToolPolicy` (`ALLOW`, `DENY`, `ASK`), interactive CLI approver (`[y/N/a]`, or `[y/N]` for always-ask tools), and `DEFAULT_NEVER_SESSION_ALLOW = {"request_package", "git_commit", "git_branch", "git_push"}`.
   - `web_search.py`: Host-mediated Tavily web search (`httpx`, `Authorization: Bearer`) wrapped in randomized per-call `<untrusted_web_results nonce="...">` delimiters (Spotlighting).
   - `packages.py`: Validation and Dockerfile rendering for host-mediated `pip` (`packaging.requirements.Requirement`, blocking direct URLs and markers) and `apt` (Debian Policy package-name allowlist) installs.
   - `breakers.py`: `CircuitBreaker` enforcing opt-in step/token/wall-clock caps and consecutive tool-error limits, with per-prompt counter resets.
@@ -74,6 +84,7 @@ Inside a session:
 - **Host-only credentials:** API keys (`OPENAI_API_KEY`, `TAVILY_API_KEY`) live only in host environment variables and are never passed into containers, traces, logs, or error messages.
 - **Host-mediated `web_search`:** Calls run on the host via `httpx` so the container remains offline. Snippets are capped and wrapped in randomized per-call `<untrusted_web_results nonce="...">` delimiters to reduce prompt-injection risk; runs automatically when `TAVILY_API_KEY` is set, or behind `[y/N/a]` approval with `--ask-search`.
 - **Host-mediated `request_package`:** Always requires explicit `[y/N]` approval (never session-allowed; automatically denied on non-TTY input). Validates `pip` specifiers with `packaging` (blocking direct URLs and markers) and `apt` names against Debian Policy (`^[a-z0-9][a-z0-9+.-]{1,127}$`). Builds a labeled ephemeral derived image on the host, spawns the new offline container **first** (keeping the old container alive if spawn fails), preserves `/workspace` via the named volume, and deletes all managed containers, volumes, and images on exit or via `solis prune`.
+- **Host-mediated Git tools:** Registered only when `-w` is a git repository root (`.git/` stays outside the sandbox). `git_read` (`status`, `diff`, `log`, `branches`) is auto-allowed with bounded output; `git_commit`, `git_branch`, and `git_push` always require `[y/N]` approval (never session-allowed; auto-denied on non-TTY), block unsafe paths (`.env*`, symlinks, `.git/`), refuse force pushes and unconfigured remotes, guard writes when host sync is blocked, and automatically resync the sandbox after branch switches.
 
 ## Development Checks
 

@@ -14,6 +14,13 @@ from solis.runtime.compaction import (
     clear_old_tool_outputs,
     summarize_older_turns,
 )
+from solis.runtime.git_tools import (
+    MAX_COMMIT_PATHS,
+    MAX_LOG_LIMIT,
+    GitBranchAction,
+    GitReadAction,
+    HostGitRunner,
+)
 from solis.runtime.packages import MAX_PACKAGES_PER_REQUEST, PackageManager
 from solis.runtime.paths import UnsafePathError, validate_writable_workspace_path
 from solis.runtime.policy import ApprovalFn, ToolPolicy
@@ -38,61 +45,203 @@ from solis.types import (
 class ReadFileArgs(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    path: str = Field(min_length=1)
-    start_line: int | None = Field(default=None, ge=1)
-    end_line: int | None = Field(default=None, ge=1)
+    path: str = Field(
+        min_length=1,
+        description="Workspace-relative file path to read.",
+    )
+    start_line: int | None = Field(
+        default=None,
+        ge=1,
+        description="Optional 1-based starting line number (inclusive).",
+    )
+    end_line: int | None = Field(
+        default=None,
+        ge=1,
+        description="Optional 1-based ending line number (inclusive).",
+    )
 
 
 class WriteFileArgs(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    path: str = Field(min_length=1)
-    content: str
+    path: str = Field(
+        min_length=1,
+        description="Workspace-relative file path to create or overwrite (no .git/ or .env*).",
+    )
+    content: str = Field(
+        description="Full UTF-8 text content to write to the file.",
+    )
 
 
 class EditFileArgs(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    path: str = Field(min_length=1)
-    old_str: str = Field(min_length=1)
-    new_str: str
-    replace_all: bool = False
+    path: str = Field(
+        min_length=1,
+        description="Workspace-relative path of an existing file to edit (no .git/ or .env*).",
+    )
+    old_str: str = Field(
+        min_length=1,
+        description="Exact existing text to match (omit read_file line-number prefixes).",
+    )
+    new_str: str = Field(
+        description="Replacement text (must differ from old_str).",
+    )
+    replace_all: bool = Field(
+        default=False,
+        description="Replace every occurrence of old_str instead of requiring a unique match.",
+    )
 
 
 class ListFilesArgs(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    path: str = Field(default=".", min_length=1)
+    path: str = Field(
+        default=".",
+        min_length=1,
+        description="Workspace-relative directory path to list (defaults to '.').",
+    )
 
 
 class SearchFilesArgs(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    pattern: str = Field(min_length=1)
-    path: str = Field(default=".", min_length=1)
-    glob: str | None = Field(default=None, min_length=1)
+    pattern: str = Field(
+        min_length=1,
+        description="Regular expression pattern to search for via ripgrep.",
+    )
+    path: str = Field(
+        default=".",
+        min_length=1,
+        description="Workspace-relative directory or file path to search within.",
+    )
+    glob: str | None = Field(
+        default=None,
+        min_length=1,
+        description="Optional ripgrep glob filter (e.g. '*.py' or '!tests/**').",
+    )
 
 
 class RunCommandArgs(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    command: str = Field(min_length=1)
-    timeout_s: float = Field(default=30.0, gt=0.0, le=300.0)
+    command: str = Field(
+        min_length=1,
+        description="Shell command to execute inside the offline sandbox (/workspace).",
+    )
+    timeout_s: float = Field(
+        default=30.0,
+        gt=0.0,
+        le=300.0,
+        description="Command timeout in seconds (default 30, max 300).",
+    )
 
 
 class WebSearchArgs(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    query: str = Field(min_length=1, max_length=DEFAULT_MAX_QUERY_CHARS)
-    max_results: int = Field(default=5, ge=1, le=10)
+    query: str = Field(
+        min_length=1,
+        max_length=DEFAULT_MAX_QUERY_CHARS,
+        description="Search query string sent via the host (max 300 chars).",
+    )
+    max_results: int = Field(
+        default=5,
+        ge=1,
+        le=10,
+        description="Maximum number of search results to return (1-10, default 5).",
+    )
 
 
 class RequestPackageArgs(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    packages: list[str] = Field(min_length=1, max_length=MAX_PACKAGES_PER_REQUEST)
-    manager: PackageManager = "pip"
-    reason: str | None = None
+    packages: list[str] = Field(
+        min_length=1,
+        max_length=MAX_PACKAGES_PER_REQUEST,
+        description=(
+            "Packages to install (max 10). Use PEP 508 specs without URLs/markers for pip, "
+            "or lowercase Debian package names for apt."
+        ),
+    )
+    manager: PackageManager = Field(
+        default="pip",
+        description="Package manager to use: 'pip' (default) or 'apt'.",
+    )
+    reason: str | None = Field(
+        default=None,
+        description="Short justification displayed directly in the user's [y/N] approval prompt.",
+    )
+
+
+class GitReadArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    action: GitReadAction = Field(
+        description="Read operation: 'status', 'diff', 'log', or 'branches'.",
+    )
+    path: str | None = Field(
+        default=None,
+        min_length=1,
+        description="Optional workspace-relative path filter (applies to 'diff' and 'log').",
+    )
+    staged: bool = Field(
+        default=False,
+        description="When true with action='diff', inspect staged changes (--cached).",
+    )
+    ref: str | None = Field(
+        default=None,
+        min_length=1,
+        description=(
+            "Optional commit, branch, or range (e.g. 'HEAD~1') for 'diff' or 'log'. "
+            "Must not start with '-'."
+        ),
+    )
+    limit: int = Field(
+        default=10,
+        ge=1,
+        le=MAX_LOG_LIMIT,
+        description="Maximum number of commits to show for action='log' (1-50, default 10).",
+    )
+
+
+class GitCommitArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    paths: list[str] = Field(
+        min_length=1,
+        max_length=MAX_COMMIT_PATHS,
+        description=(
+            "Explicit workspace-relative file paths to stage and commit "
+            "(modified, new, or deleted; blocks .env*, .git/, and symlinks)."
+        ),
+    )
+    message: str = Field(
+        min_length=1,
+        description="Non-empty commit message shown in the user's [y/N] approval prompt.",
+    )
+
+
+class GitBranchArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    action: GitBranchAction = Field(
+        description="Branch action: 'create' (new branch and switch) or 'switch' (existing).",
+    )
+    name: str = Field(
+        min_length=1,
+        description="Valid git branch name (must not start with '-').",
+    )
+
+
+class GitPushArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    branch: str | None = Field(
+        default=None,
+        min_length=1,
+        description="Branch to push to origin (defaults to the current checked-out branch).",
+    )
 
 
 PostToolHook = Callable[[ToolCall, ToolResult, SandboxProtocol], ToolResult]
@@ -385,7 +534,68 @@ def register_web_search_tool(registry: ToolRegistry, provider: WebSearchProvider
     )
 
 
-def build_default_registry(*, web_search: WebSearchProvider | None = None) -> ToolRegistry:
+def register_git_tools(registry: ToolRegistry, git_runner: HostGitRunner) -> None:
+    def _handle_git_read(args: GitReadArgs, sandbox: SandboxProtocol) -> str:
+        return git_runner.read(
+            args.action,
+            path=args.path,
+            staged=args.staged,
+            ref=args.ref,
+            limit=args.limit,
+        )
+
+    def _handle_git_commit(args: GitCommitArgs, sandbox: SandboxProtocol) -> str:
+        return git_runner.commit(args.paths, args.message)
+
+    def _handle_git_branch(args: GitBranchArgs, sandbox: SandboxProtocol) -> str:
+        return git_runner.branch(args.action, args.name)
+
+    def _handle_git_push(args: GitPushArgs, sandbox: SandboxProtocol) -> str:
+        return git_runner.push(branch=args.branch)
+
+    registry.register(
+        name="git_read",
+        description=(
+            "Inspect the host git repository (status, diff, log, or branches). "
+            "Use this instead of running git inside the sandbox."
+        ),
+        args_model=GitReadArgs,
+        handler=_handle_git_read,
+    )
+    registry.register(
+        name="git_commit",
+        description=(
+            "Stage and commit the explicitly listed workspace files on the host git repository. "
+            "Always requires user approval."
+        ),
+        args_model=GitCommitArgs,
+        handler=_handle_git_commit,
+    )
+    registry.register(
+        name="git_branch",
+        description=(
+            "Create a new branch or switch branches on the host git repository "
+            "(switching resyncs the sandbox). Always requires user approval."
+        ),
+        args_model=GitBranchArgs,
+        handler=_handle_git_branch,
+    )
+    registry.register(
+        name="git_push",
+        description=(
+            "Push a branch to origin on the host (never force-pushes). "
+            "Always requires user approval."
+        ),
+        args_model=GitPushArgs,
+        handler=_handle_git_push,
+    )
+
+
+def build_default_registry(
+    *,
+    web_search: WebSearchProvider | None = None,
+    git_runner: HostGitRunner | None = None,
+) -> ToolRegistry:
     registry = ToolRegistry()
     registry.register(
         name="read_file",
@@ -442,6 +652,8 @@ def build_default_registry(*, web_search: WebSearchProvider | None = None) -> To
     )
     if web_search is not None:
         register_web_search_tool(registry, web_search)
+    if git_runner is not None:
+        register_git_tools(registry, git_runner)
     return registry
 
 

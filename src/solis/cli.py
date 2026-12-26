@@ -25,6 +25,7 @@ from solis.runtime.agent_loop import (
 )
 from solis.runtime.breakers import CircuitBreaker
 from solis.runtime.compaction import CompactionEvent
+from solis.runtime.git_tools import GIT_WRITE_TOOLS, HostGitRunner, is_git_repo_root
 from solis.runtime.paths import (
     PROTECTED_WORKSPACE_DIRS,
     UnsafePathError,
@@ -461,6 +462,32 @@ def _format_tool_target(call: ToolCall) -> str:
             clean_reason = " ".join(reason.split())
             label = f'{label} — "{clean_reason}"'
         return label
+    if call.name == "git_read":
+        action = str(call.arguments.get("action", "status"))
+        extra: list[str] = []
+        if call.arguments.get("staged"):
+            extra.append("staged")
+        if call.arguments.get("ref"):
+            extra.append(str(call.arguments["ref"]))
+        if call.arguments.get("path"):
+            extra.append(str(call.arguments["path"]))
+        return f"{action} {' '.join(extra)}".strip()
+    if call.name == "git_commit":
+        raw_paths = call.arguments.get("paths")
+        paths_text = (
+            ", ".join(str(p) for p in raw_paths)
+            if isinstance(raw_paths, list)
+            else str(raw_paths or "")
+        )
+        message = " ".join(str(call.arguments.get("message", "")).split())
+        if len(message) > 60:
+            message = f"{message[:60]}..."
+        return f'{paths_text} — "{message}"'
+    if call.name == "git_branch":
+        return f"{call.arguments.get('action', '')} {call.arguments.get('name', '')}".strip()
+    if call.name == "git_push":
+        branch = call.arguments.get("branch")
+        return f"origin/{branch}" if branch else "origin"
     return _format_preview(json.dumps(call.arguments, sort_keys=True))
 
 
@@ -522,13 +549,34 @@ def _cmd_run(
         tavily_key = os.environ.get(DEFAULT_TAVILY_API_KEY_ENV)
         active_search = TavilySearchProvider(api_key=tavily_key) if tavily_key else None
 
-    registry = build_default_registry(web_search=active_search)
+    active_sandbox: SandboxProtocol = (
+        sandbox if sandbox is not None else DockerSandbox(run_id=run_id)
+    )
     ui = SessionUI(out)
+    active_git: HostGitRunner | None = None
+    if is_git_repo_root(workspace):
+        def _sync_after_git_switch() -> str | None:
+            delta = syncer.pull_host_changes(active_sandbox)
+            if delta.changed_count > 0:
+                ui.render_host_sync(len(delta.added), len(delta.modified), len(delta.deleted))
+                return f"+{len(delta.added)} ~{len(delta.modified)} -{len(delta.deleted)}"
+            return None
+
+        active_git = HostGitRunner(
+            workspace,
+            is_sync_blocked=lambda: syncer.has_blocked_sync,
+            on_workspace_changed=_sync_after_git_switch,
+        )
+
+    registry = build_default_registry(web_search=active_search, git_runner=active_git)
     search_mode = (
         "off" if active_search is None else ("ask" if args.ask_search else "on")
     )
     stream_in = in_stream if in_stream is not None else sys.stdin
     policy_rules: dict[str, PolicyDecision] = {"request_package": PolicyDecision.ASK}
+    if active_git is not None:
+        for tool_name in GIT_WRITE_TOOLS:
+            policy_rules[tool_name] = PolicyDecision.ASK
     if args.ask_search:
         policy_rules["web_search"] = PolicyDecision.ASK
     policy = ToolPolicy(policy_rules)
@@ -545,9 +593,6 @@ def _cmd_run(
             max_wall_time_s=args.max_wall_time_s,
             max_consecutive_tool_errors=args.max_tool_errors,
         )
-    )
-    active_sandbox: SandboxProtocol = (
-        sandbox if sandbox is not None else DockerSandbox(run_id=run_id)
     )
     system_prompt = DEFAULT_SYSTEM_PROMPT
     initial_messages = [ChatMessage(role=MessageRole.SYSTEM, content=system_prompt)]
@@ -627,6 +672,7 @@ def _cmd_run(
                     checks_enabled=not args.no_check,
                     search_mode=search_mode,
                     compact_at_tokens=args.compact_at_tokens,
+                    git_enabled=active_git is not None,
                 )
 
                 while True:

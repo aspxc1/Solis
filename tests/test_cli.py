@@ -1196,3 +1196,80 @@ def test_cmd_run_creates_scratch_workspace_when_omitted_and_caps_oversized(
         collect_workspace_files(big_ws, max_files=1)
     with pytest.raises(ValueError, match="MB"):
         collect_workspace_files(big_ws, max_bytes=8)
+
+
+def test_cmd_run_wires_git_tools_only_for_git_repo_root(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "-C", str(repo), "init", "-b", "main"], check=True, capture_output=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "config", "user.name", "Test"],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["git", "-C", str(repo), "config", "user.email", "t@example.com"],
+        check=True,
+        capture_output=True,
+    )
+    (repo / "a.py").write_text("x = 1\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "a.py"], check=True, capture_output=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "commit", "-m", "init"],
+        check=True,
+        capture_output=True,
+    )
+    (repo / "a.py").write_text("x = 2\n", encoding="utf-8")
+
+    db_path = tmp_path / "traces.db"
+    args_git = build_parser().parse_args(
+        ["run", "-w", str(repo), "-m", "mock-model", "--db", str(db_path)]
+    )
+    llm_git = ScriptedMockLLMClient(
+        [
+            LLMResponse(
+                tool_calls=[ToolCall(id="r1", name="git_read", arguments={"action": "status"})]
+            ),
+            LLMResponse(
+                tool_calls=[
+                    ToolCall(
+                        id="c1",
+                        name="git_commit",
+                        arguments={"paths": ["a.py"], "message": "update a"},
+                    )
+                ]
+            ),
+            LLMResponse(content="Checked git."),
+        ]
+    )
+    out_git = io.StringIO()
+    assert (
+        _cmd_run(
+            args_git,
+            out=out_git,
+            err=io.StringIO(),
+            in_stream=io.StringIO("check and commit\n"),
+            llm_client=llm_git,
+            sandbox=InMemoryFakeSandbox(),
+        )
+        == 0
+    )
+    assert "[0] git_read(status) -> OK" in out_git.getvalue()
+    assert '[1] git_commit(a.py — "update a") -> ERR' in out_git.getvalue()
+    assert any(t.name == "git_read" for t in (llm_git.calls[0].tools or []))
+
+    scratch_args = build_parser().parse_args(["run", "-m", "mock-model", "--db", str(db_path)])
+    llm_plain = ScriptedMockLLMClient([LLMResponse(content="Hi.")])
+    assert (
+        _cmd_run(
+            scratch_args,
+            out=io.StringIO(),
+            err=io.StringIO(),
+            in_stream=io.StringIO("hi\n"),
+            llm_client=llm_plain,
+            sandbox=InMemoryFakeSandbox(),
+            workspaces_dir=tmp_path / "workspaces",
+        )
+        == 0
+    )
+    assert not any(t.name.startswith("git_") for t in (llm_plain.calls[0].tools or []))
