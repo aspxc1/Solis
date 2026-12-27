@@ -175,11 +175,11 @@ class SessionUI:
                 sun_style = "dim" if idx >= _HORIZON_START_ROW else accent
                 header.append(sun_line, style=sun_style)
                 header.append("  ")
-                header.append(word_line, style="bold")
+                header.append(word_line, style=f"bold {accent}")
                 if idx < len(_SUN_LINES) - 1:
                     header.append("\n")
         else:
-            header = Text("SOLIS", style="bold")
+            header = Text("SOLIS", style=f"bold {self._accent_style()}")
 
         runtime_parts = [
             "sandbox",
