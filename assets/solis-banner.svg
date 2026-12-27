@@ -1,17 +1,18 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 168" width="640" height="168" role="img" aria-label="Solis">
-  <rect x="0.5" y="0.5" width="639" height="167" rx="10" fill="#0D1117" stroke="#30363D" stroke-width="1"/>
-  <g font-family="'Cascadia Mono', 'JetBrains Mono', 'Fira Code', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16" xml:space="preserve">
-    <text x="28" y="40" fill="#FFD166">          │        </text>
-    <text x="236" y="40" fill="#FFD166">███████╗ ██████╗ ██╗     ██╗███████╗</text>
-    <text x="28" y="60" fill="#F9BC60">      ╲  ▄█▄  ╱    </text>
-    <text x="236" y="60" fill="#F9BC60">██╔════╝██╔═══██╗██║     ██║██╔════╝</text>
-    <text x="28" y="80" fill="#F4A261">    ─  ▄█████▄  ─  </text>
-    <text x="236" y="80" fill="#F4A261">███████╗██║   ██║██║     ██║███████╗</text>
-    <text x="28" y="100" fill="#EE8959">   ─── ███████ ─── </text>
-    <text x="236" y="100" fill="#EE8959">╚════██║██║   ██║██║     ██║╚════██║</text>
-    <text x="28" y="120" fill="#C88A4B">  ═════════════════</text>
-    <text x="236" y="120" fill="#E76F51">███████║╚██████╔╝███████╗██║███████║</text>
-    <text x="28" y="140" fill="#9E6B3B">    ─── ═════ ───  </text>
-    <text x="236" y="140" fill="#C85A3A">╚══════╝ ╚═════╝ ╚══════╝╚═╝╚══════╝</text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 620 156" width="620" height="156" role="img" aria-label="Solis">
+  <style>text { white-space: pre; }</style>
+  <rect x="0.5" y="0.5" width="619" height="155" rx="10" fill="#0D1117" stroke="#30363D" stroke-width="1"/>
+  <g style="white-space: pre" font-family="'Cascadia Mono', 'JetBrains Mono', 'Fira Code', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16" xml:space="preserve">
+    <text x="32" y="38" fill="#FFD166">&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;│&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;</text>
+    <text x="234" y="38" fill="#FFD166">███████╗&#160;██████╗&#160;██╗&#160;&#160;&#160;&#160;&#160;██╗███████╗</text>
+    <text x="32" y="57" fill="#F9BC60">&#160;&#160;&#160;&#160;&#160;&#160;╲&#160;&#160;▄█▄&#160;&#160;╱&#160;&#160;&#160;&#160;</text>
+    <text x="234" y="57" fill="#F9BC60">██╔════╝██╔═══██╗██║&#160;&#160;&#160;&#160;&#160;██║██╔════╝</text>
+    <text x="32" y="76" fill="#F4A261">&#160;&#160;&#160;&#160;─&#160;&#160;▄█████▄&#160;&#160;─&#160;&#160;</text>
+    <text x="234" y="76" fill="#F4A261">███████╗██║&#160;&#160;&#160;██║██║&#160;&#160;&#160;&#160;&#160;██║███████╗</text>
+    <text x="32" y="95" fill="#EE8959">&#160;&#160;&#160;───&#160;███████&#160;───&#160;</text>
+    <text x="234" y="95" fill="#EE8959">╚════██║██║&#160;&#160;&#160;██║██║&#160;&#160;&#160;&#160;&#160;██║╚════██║</text>
+    <text x="32" y="114" fill="#C88A4B">&#160;&#160;═════════════════</text>
+    <text x="234" y="114" fill="#E76F51">███████║╚██████╔╝███████╗██║███████║</text>
+    <text x="32" y="133" fill="#9E6B3B">&#160;&#160;&#160;&#160;───&#160;═════&#160;───&#160;&#160;</text>
+    <text x="234" y="133" fill="#C85A3A">╚══════╝&#160;╚═════╝&#160;╚══════╝╚═╝╚══════╝</text>
   </g>
 </svg>
