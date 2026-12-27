@@ -18,18 +18,8 @@ from solis.runtime.agent_loop import LoopTurn
 from solis.runtime.compaction import CompactionEvent
 from solis.types import TokenUsage, ToolCall, ToolResult
 
-SOLAR_GRADIENT: tuple[str, ...] = (
-    "#FFD166",
-    "#F9BC60",
-    "#F4A261",
-    "#EE8959",
-    "#E76F51",
-    "#C85A3A",
-)
-_HORIZON_COLORS: dict[int, str] = {
-    4: "#C88A4B",
-    5: "#9E6B3B",
-}
+SOLAR_ACCENT = "#F4A261"
+_HORIZON_START_ROW = 4
 _SUN_LINES: tuple[str, ...] = (
     "          │        ",
     "      ╲  ▄█▄  ╱    ",
@@ -147,6 +137,11 @@ class SessionUI:
             else None
         )
 
+    def _accent_style(self) -> str:
+        if self._console is not None and self._console.color_system in {"truecolor", "256"}:
+            return SOLAR_ACCENT
+        return "bright_yellow"
+
     def render_banner(
         self,
         *,
@@ -172,18 +167,19 @@ class SessionUI:
             self._width if self._width is not None else self._console.width
         )
         if effective_width >= _FULL_BANNER_MIN_WIDTH:
+            accent = self._accent_style()
             header = Text(no_wrap=True)
             for idx, (sun_line, word_line) in enumerate(
                 zip(_SUN_LINES, _WORDMARK_LINES, strict=True)
             ):
-                sun_style = _HORIZON_COLORS.get(idx, SOLAR_GRADIENT[idx])
+                sun_style = "dim" if idx >= _HORIZON_START_ROW else accent
                 header.append(sun_line, style=sun_style)
                 header.append("  ")
-                header.append(word_line, style=SOLAR_GRADIENT[idx])
+                header.append(word_line, style="bold")
                 if idx < len(_SUN_LINES) - 1:
                     header.append("\n")
         else:
-            header = Text("SOLIS", style=f"bold {SOLAR_GRADIENT[0]}")
+            header = Text("SOLIS", style="bold")
 
         runtime_parts = [
             "sandbox",
@@ -224,7 +220,7 @@ class SessionUI:
             self._out.write("\n> ")
             self._out.flush()
             return
-        self._console.print(Text("\nsolis › ", style=f"bold {SOLAR_GRADIENT[2]}"), end="")
+        self._console.print(Text("\nsolis › ", style=f"bold {self._accent_style()}"), end="")
         self._out.flush()
 
     def _render_verbose_details(
@@ -334,7 +330,7 @@ class SessionUI:
             self._out.flush()
             return
         line = Text()
-        line.append("[compact] ", style=f"bold {SOLAR_GRADIENT[2]}")
+        line.append("[compact] ", style=f"bold {self._accent_style()}")
         line.append(detail, style="dim")
         self._console.print(line)
         self._out.flush()
@@ -362,7 +358,7 @@ class SessionUI:
             self._out.flush()
             return
         if tone == "warn":
-            style = SOLAR_GRADIENT[2]
+            style = self._accent_style()
         elif tone == "error":
             style = "bold red"
         else:
