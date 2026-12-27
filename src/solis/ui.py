@@ -21,6 +21,18 @@ from solis.runtime.compaction import CompactionEvent
 from solis.types import TokenUsage, ToolCall, ToolResult
 
 SOLAR_ACCENT = "#F0B429"
+SOLAR_GRADIENT: tuple[str, ...] = (
+    "#FFD166",
+    "#F9BC60",
+    "#F4A261",
+    "#EE8959",
+    "#E76F51",
+    "#C85A3A",
+)
+_HORIZON_COLORS: dict[int, str] = {
+    4: "#C88A4B",
+    5: "#9E6B3B",
+}
 _HORIZON_START_ROW = 4
 _STD_OUTPUT_HANDLE = -11
 _ENABLE_VIRTUAL_TERMINAL_PROCESSING = 0x0004
@@ -160,8 +172,11 @@ class SessionUI:
             else None
         )
 
+    def _supports_gradient(self) -> bool:
+        return self._console is not None and self._console.color_system in {"truecolor", "256"}
+
     def _accent_style(self) -> str:
-        if self._console is not None and self._console.color_system in {"truecolor", "256"}:
+        if self._supports_gradient():
             return SOLAR_ACCENT
         return "bright_yellow"
 
@@ -179,7 +194,9 @@ class SessionUI:
     ) -> None:
         if self._console is None:
             self._out.write("Solis\n")
-            self._out.write(f"Run: {run_id} | Model: {model} | Workspace: {workspace}\n")
+            self._out.write(
+                f"Run: {run_id} | Model: {model} | Workspace: {workspace.resolve()}\n"
+            )
             if instructions_sources:
                 self._out.write(f"Instructions: {', '.join(instructions_sources)}\n")
             self._out.write("Commands: /compact, /status, /exit\n")
@@ -190,15 +207,20 @@ class SessionUI:
             self._width if self._width is not None else self._console.width
         )
         if effective_width >= _FULL_BANNER_MIN_WIDTH:
-            accent = self._accent_style()
+            use_gradient = self._supports_gradient()
             header = Text(no_wrap=True)
             for idx, (sun_line, word_line) in enumerate(
                 zip(_SUN_LINES, _WORDMARK_LINES, strict=True)
             ):
-                sun_style = "dim" if idx >= _HORIZON_START_ROW else accent
+                if use_gradient:
+                    sun_style = _HORIZON_COLORS.get(idx, SOLAR_GRADIENT[idx])
+                    word_style = SOLAR_GRADIENT[idx]
+                else:
+                    sun_style = "dim" if idx >= _HORIZON_START_ROW else "bright_yellow"
+                    word_style = "bold bright_yellow"
                 header.append(sun_line, style=sun_style)
                 header.append("  ")
-                header.append(word_line, style=f"bold {accent}")
+                header.append(word_line, style=word_style)
                 if idx < len(_SUN_LINES) - 1:
                     header.append("\n")
         else:

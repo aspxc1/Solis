@@ -108,7 +108,7 @@ def _handle_slash_command(
         return "exit"
     if user_text == "/status":
         net = syncer.net_summary()
-        out.write(f"Run: {run_id} | Model: {model} | Workspace: {workspace}\n")
+        out.write(f"Run: {run_id} | Model: {model} | Workspace: {workspace.resolve()}\n")
         out.write(
             f"Steps: {session.step_index} | Tokens: {session.total_tokens} "
             f"(last prompt: {session.last_prompt_tokens}) | "
