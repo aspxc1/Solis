@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import ctypes
 import json
 import os
+import sys
 from collections.abc import Callable, Sequence
 from pathlib import Path
-from typing import Literal, TextIO
+from typing import Any, Literal, TextIO
 
 from rich import box
 from rich.console import Console, Group
@@ -18,8 +20,27 @@ from solis.runtime.agent_loop import LoopTurn
 from solis.runtime.compaction import CompactionEvent
 from solis.types import TokenUsage, ToolCall, ToolResult
 
-SOLAR_ACCENT = "#F4A261"
+SOLAR_ACCENT = "#F0B429"
 _HORIZON_START_ROW = 4
+_STD_OUTPUT_HANDLE = -11
+_ENABLE_VIRTUAL_TERMINAL_PROCESSING = 0x0004
+
+
+def _enable_windows_vt_mode() -> None:
+    if sys.platform != "win32":
+        return
+    try:
+        # Windows-only attribute; getattr keeps Linux mypy checks clean.
+        windll: Any = getattr(ctypes, "windll", None)
+        if windll is None:
+            return
+        kernel32 = windll.kernel32
+        handle = kernel32.GetStdHandle(_STD_OUTPUT_HANDLE)
+        mode = ctypes.c_uint32()
+        if kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
+            kernel32.SetConsoleMode(handle, mode.value | _ENABLE_VIRTUAL_TERMINAL_PROCESSING)
+    except Exception:
+        return
 _SUN_LINES: tuple[str, ...] = (
     "          │        ",
     "      ╲  ▄█▄  ╱    ",
@@ -125,6 +146,8 @@ class SessionUI:
             self.is_rich = force_rich
         else:
             self.is_rich = bool(out.isatty()) and not os.environ.get("NO_COLOR")
+        if self.is_rich and out is sys.stdout:
+            _enable_windows_vt_mode()
         self._console: Console | None = (
             Console(
                 file=out,
