@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import io
+import tarfile
 import uuid
 
 import docker
 import pytest
 
-from solis.runtime.paths import UnsafeArchiveError, UnsafePathError
+from solis.runtime import sandbox as sandbox_mod
 from solis.runtime.sandbox import (
     MANAGED_LABEL_KEY,
     RUN_ID_LABEL_KEY,
@@ -140,11 +142,12 @@ def test_docker_sandbox_hardening_invariants() -> None:
 
 
 @pytest.mark.docker
-def test_docker_sandbox_refuses_symlinks() -> None:
+def test_docker_sandbox_skips_symlinks_on_list_and_export() -> None:
     run_id = f"test-sym-{uuid.uuid4().hex[:8]}"
     docker_client = docker.from_env()
     try:
         with DockerSandbox(run_id=run_id, client=docker_client) as sb:
+            sb.write_file("ok.txt", "hi\n")
             plant = sb.exec(
                 [
                     "python",
@@ -157,22 +160,8 @@ def test_docker_sandbox_refuses_symlinks() -> None:
             )
             assert plant.exit_code == 0
 
-            with pytest.raises(UnsafePathError):
-                sb.read_file("leak.txt")
-            with pytest.raises(UnsafePathError):
-                sb.write_file("linkdir/pwn.py", "bad")
-            with pytest.raises(UnsafePathError):
-                sb.list_files("linkdir")
-
-            check_tmp = sb.exec(
-                ["python", "-c", "import os; print(os.path.exists('/tmp/pwn.py'))"]
-            )
-            assert check_tmp.exit_code == 0
-            assert check_tmp.stdout.strip() == "False"
-
-            assert sb.list_files(".") == []
-            with pytest.raises(UnsafeArchiveError):
-                sb.export_files()
+            assert sb.list_files(".") == ["ok.txt"]
+            assert sb.export_files() == {"ok.txt": b"hi\n"}
     finally:
         prune_orphans(docker_client, run_id=run_id)
 
@@ -377,13 +366,6 @@ def test_docker_sandbox_search_files_ripgrep() -> None:
 
             with pytest.raises(ValueError):
                 sb.search_files("[unclosed")
-
-            plant = sb.exec(
-                ["python", "-c", "import os; os.symlink('/etc/passwd', '/workspace/sym')"]
-            )
-            assert plant.exit_code == 0
-            with pytest.raises(UnsafePathError):
-                sb.search_files("root", path="sym")
     finally:
         prune_orphans(docker_client, run_id=run_id)
 
@@ -516,3 +498,62 @@ def test_docker_sandbox_install_packages_keeps_old_container_when_spawn_fails() 
     assert old_container.removed is True
     assert volume.removed is True
     assert "sha256:new1" in removed_images
+
+
+def test_docker_sandbox_export_files_skips_symlinks_and_enforces_caps(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def _make_tar(entries: list[tuple[str, bytes, bytes]]) -> bytes:
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w") as tf:
+            root = tarfile.TarInfo(name="workspace/")
+            root.type = tarfile.DIRTYPE
+            tf.addfile(root)
+            for name, tar_type, payload in entries:
+                info = tarfile.TarInfo(name=name)
+                info.type = tar_type
+                if tar_type == tarfile.SYMTYPE:
+                    info.linkname = payload.decode("utf-8")
+                    tf.addfile(info)
+                else:
+                    info.size = len(payload)
+                    tf.addfile(info, io.BytesIO(payload))
+        return buf.getvalue()
+
+    class _FakeContainer:
+        def __init__(self, tar_bytes: bytes) -> None:
+            self._tar_bytes = tar_bytes
+
+        def get_archive(self, path: str) -> tuple[list[bytes], dict[str, object]]:
+            return [self._tar_bytes], {}
+
+    sb = DockerSandbox(run_id="export-unit")
+    sb._client = object()
+    sb._started = True
+
+    sb._container = _FakeContainer(
+        _make_tar(
+            [
+                ("workspace/ok.py", tarfile.REGTYPE, b"x = 1\n"),
+                ("workspace/link", tarfile.SYMTYPE, b"/etc/passwd"),
+            ]
+        )
+    )
+    assert sb.export_files() == {"ok.py": b"x = 1\n"}
+
+    monkeypatch.setattr(sandbox_mod, "MAX_WORKSPACE_BYTES", 4)
+    with pytest.raises(SandboxError, match="MB limit"):
+        sb.export_files()
+
+    monkeypatch.setattr(sandbox_mod, "MAX_WORKSPACE_BYTES", 1024 * 1024)
+    monkeypatch.setattr(sandbox_mod, "MAX_WORKSPACE_FILES", 1)
+    sb._container = _FakeContainer(
+        _make_tar(
+            [
+                ("workspace/a.py", tarfile.REGTYPE, b"a"),
+                ("workspace/b.py", tarfile.REGTYPE, b"b"),
+            ]
+        )
+    )
+    with pytest.raises(SandboxError, match="files limit"):
+        sb.export_files()

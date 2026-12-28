@@ -11,7 +11,7 @@ A hardened Docker coding-agent runtime, provider-hardened OpenAI-compatible clie
 - `src/solis/cli.py`: Interactive `solis` CLI (`run`, `list`, `show`, `prune`) with repo-root `.env` auto-loading, slash commands (`/compact`, `/status`, `/exit`), and built-in post-edit syntax checks (`--no-check` to disable).
 - `src/solis/ui.py`: Rich-backed terminal UI (`SessionUI`) with solar ASCII banner (narrow/plain/`NO_COLOR` fallbacks), live step/compaction rendering, and tool-target/preview formatters.
 - `src/solis/runtime/`:
-  - `paths.py`: Workspace path normalization, `.git/` and `.env*` write guards, symlink/leading-dash rejection, and streaming tar/gzip validation.
+  - `paths.py`: Workspace path normalization, `.git/` and `.env*` write guards, leading-dash rejection, and shared workspace file/byte limits.
   - `workspace_sync.py`: `.gitignore`-aware workspace collection (with file-count and byte caps), safe sync writes/deletes, and `LiveHostSyncer` for two-way live host sync.
   - `sandbox.py`: `SandboxProtocol`, hardened `DockerSandbox` (`network_mode="none"`, `read_only=True` rootfs, per-run labeled named volume, UID `1000`, `tmpfs /tmp` `noexec,nosuid`, `ripgrep` search, streamed bounded output, two-tier timeouts, cgroups v2 OOM detection, derived ephemeral package images with spawn-first container swaps, and orphan pruning including managed images).
   - `tools.py`: Declarative `ToolRegistry`, Pydantic arg schemas, and handlers for the 7 built-in tools (`read_file`, `write_file`, `edit_file`, `list_files`, `search_files`, `run_command`, `request_package`), optional `web_search` when `TAVILY_API_KEY` is configured, and optional host-mediated git tools (`git_read`, `git_commit`, `git_branch`, `git_push`) when the workspace is a git repository root.

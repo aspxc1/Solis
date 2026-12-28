@@ -22,9 +22,10 @@ from solis.runtime.packages import (
     validate_package_specs,
 )
 from solis.runtime.paths import (
+    MAX_WORKSPACE_BYTES,
+    MAX_WORKSPACE_FILES,
     UnsafePathError,
     normalize_workspace_path,
-    validate_tar_archive,
 )
 from solis.types import ExecResult
 
@@ -39,31 +40,23 @@ SEARCH_SKIP_DIRS: frozenset[str] = frozenset(
     {".git", ".venv", "__pycache__", "node_modules", ".pytest_cache", ".mypy_cache", ".ruff_cache"}
 )
 
-_EXIT_SYMLINK = 10
 _EXIT_NOT_FOUND = 11
 _EXIT_WRONG_TYPE = 12
 _HARD_TIMEOUT_GRACE_S = 5.0
 _BUILD_ERROR_MAX_CHARS = 600
 
-_WALK_PATH_SNIPPET = """
+_RESOLVE_PATH_SNIPPET = """
 import os, sys
 root, rel = sys.argv[1], sys.argv[2]
-if os.path.islink(root):
-    sys.exit(10)
-cur = root
-if rel != ".":
-    for part in rel.split("/"):
-        cur = os.path.join(cur, part)
-        if os.path.islink(cur):
-            sys.exit(10)
+cur = root if rel == "." else os.path.join(root, rel)
 """
 
-_CHECK_PATH_SCRIPT = _WALK_PATH_SNIPPET + """
+_CHECK_PATH_SCRIPT = _RESOLVE_PATH_SNIPPET + """
 if not os.path.exists(cur):
     sys.exit(11)
 """
 
-_READ_FILE_SCRIPT = _WALK_PATH_SNIPPET + """
+_READ_FILE_SCRIPT = _RESOLVE_PATH_SNIPPET + """
 import base64
 if not os.path.exists(cur):
     sys.exit(11)
@@ -73,7 +66,7 @@ with open(cur, "rb") as f:
     sys.stdout.write(base64.b64encode(f.read()).decode("ascii"))
 """
 
-_WRITE_FILE_SCRIPT = _WALK_PATH_SNIPPET + """
+_WRITE_FILE_SCRIPT = _RESOLVE_PATH_SNIPPET + """
 import base64
 payload = sys.argv[3]
 if os.path.isdir(cur):
@@ -85,7 +78,7 @@ with open(cur, "wb") as f:
     f.write(base64.b64decode(payload))
 """
 
-_DELETE_FILE_SCRIPT = _WALK_PATH_SNIPPET + """
+_DELETE_FILE_SCRIPT = _RESOLVE_PATH_SNIPPET + """
 if not os.path.exists(cur):
     sys.exit(0)
 if os.path.isdir(cur):
@@ -93,7 +86,7 @@ if os.path.isdir(cur):
 os.unlink(cur)
 """
 
-_LIST_FILES_SCRIPT = _WALK_PATH_SNIPPET + """
+_LIST_FILES_SCRIPT = _RESOLVE_PATH_SNIPPET + """
 import json
 if not os.path.exists(cur):
     sys.exit(11)
@@ -466,19 +459,40 @@ class DockerSandbox:
     def export_files(self) -> dict[str, bytes]:
         _, container = self._require_started()
         chunks, _ = container.get_archive(WORKSPACE_DIR)
-        tar_bytes = b"".join(chunks)
-        validate_tar_archive(tar_bytes, strip_prefix="workspace")
+        max_raw_bytes = MAX_WORKSPACE_BYTES + MAX_WORKSPACE_FILES * 1024 + 65_536
+        buf = bytearray()
+        for chunk in chunks:
+            if len(buf) + len(chunk) > max_raw_bytes:
+                limit_mb = MAX_WORKSPACE_BYTES // (1024 * 1024)
+                raise SandboxError(f"Sandbox export exceeds {limit_mb} MB limit")
+            buf.extend(chunk)
 
         files: dict[str, bytes] = {}
-        with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r|") as tf:
-            for member in tf:
-                if not member.isreg():
-                    continue
-                norm_member = normalize_workspace_path(member.name, allow_root=True)
-                rel_path = norm_member.removeprefix("workspace/")
-                extracted = tf.extractfile(member)
-                if extracted is not None:
-                    files[rel_path] = extracted.read()
+        total_bytes = 0
+        try:
+            with tarfile.open(fileobj=io.BytesIO(buf), mode="r|") as tf:
+                for member in tf:
+                    if not member.isreg():
+                        continue
+                    norm_member = normalize_workspace_path(member.name, allow_root=True)
+                    if not norm_member.startswith("workspace/"):
+                        continue
+                    rel_path = norm_member.removeprefix("workspace/")
+                    if len(files) >= MAX_WORKSPACE_FILES:
+                        raise SandboxError(
+                            f"Sandbox export exceeds {MAX_WORKSPACE_FILES} files limit"
+                        )
+                    if member.size < 0 or total_bytes + member.size > MAX_WORKSPACE_BYTES:
+                        limit_mb = MAX_WORKSPACE_BYTES // (1024 * 1024)
+                        raise SandboxError(f"Sandbox export exceeds {limit_mb} MB limit")
+                    extracted = tf.extractfile(member)
+                    if extracted is None:
+                        continue
+                    data = extracted.read()
+                    files[rel_path] = data
+                    total_bytes += len(data)
+        except (tarfile.TarError, EOFError, OSError) as exc:
+            raise SandboxError(f"Failed to read sandbox archive: {exc}") from exc
         return files
 
     def _run_fs_script(
@@ -496,8 +510,6 @@ class DockerSandbox:
             max_output_bytes=None,
             check_oom=False,
         )
-        if res.exit_code == _EXIT_SYMLINK:
-            raise UnsafePathError(f"Symlink rejected in {op}({norm!r})")
         if res.exit_code == _EXIT_NOT_FOUND:
             raise FileNotFoundError(norm)
         if res.exit_code == _EXIT_WRONG_TYPE:

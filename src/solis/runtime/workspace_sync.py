@@ -7,6 +7,8 @@ from pathlib import Path, PurePosixPath
 
 from solis.runtime.agent_loop import PostToolHook
 from solis.runtime.paths import (
+    MAX_WORKSPACE_BYTES,
+    MAX_WORKSPACE_FILES,
     PROTECTED_WORKSPACE_DIRS,
     UnsafePathError,
     is_env_filename,
@@ -16,8 +18,6 @@ from solis.runtime.paths import (
 from solis.runtime.sandbox import SandboxProtocol
 from solis.types import ToolCall, ToolResult
 
-MAX_WORKSPACE_FILES = 10_000
-MAX_WORKSPACE_BYTES = 250 * 1024 * 1024
 FORBIDDEN_SYNC_DIRS: frozenset[str] = PROTECTED_WORKSPACE_DIRS
 CACHE_SKIP_DIRS: frozenset[str] = frozenset(
     {".venv", "__pycache__", "node_modules", ".pytest_cache", ".mypy_cache", ".ruff_cache"}
