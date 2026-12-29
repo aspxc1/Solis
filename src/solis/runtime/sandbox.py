@@ -92,13 +92,16 @@ if not os.path.exists(cur):
     sys.exit(11)
 if not os.path.isdir(cur):
     sys.exit(12)
+root_real = os.path.realpath(root)
 found = []
 for dirpath, dirnames, filenames in os.walk(cur, followlinks=False):
     dirnames[:] = [d for d in dirnames if not os.path.islink(os.path.join(dirpath, d))]
     for fname in filenames:
         full = os.path.join(dirpath, fname)
         if os.path.islink(full):
-            continue
+            real = os.path.realpath(full)
+            if not real.startswith(root_real + os.sep) or not os.path.isfile(real):
+                continue
         found.append(os.path.relpath(full, root).replace(os.sep, "/"))
 sys.stdout.write(json.dumps(sorted(found)))
 """
@@ -228,7 +231,12 @@ class SandboxProtocol(Protocol):
 
     def __exit__(self, exc_type: object, exc_val: object, exc_tb: object) -> None: ...
 
-    def seed_files(self, files: dict[str, bytes]) -> None: ...
+    def seed_files(
+        self,
+        files: dict[str, bytes],
+        *,
+        symlinks: dict[str, str] | None = None,
+    ) -> None: ...
 
     def export_files(self) -> dict[str, bytes]: ...
 
@@ -408,16 +416,31 @@ class DockerSandbox:
                     except (NotFound, APIError):
                         pass
 
-    def seed_files(self, files: dict[str, bytes]) -> None:
+    def seed_files(
+        self,
+        files: dict[str, bytes],
+        *,
+        symlinks: dict[str, str] | None = None,
+    ) -> None:
         _, container = self._require_started()
-        if not files:
+        if not files and not symlinks:
             return
 
         normalized_files: dict[str, bytes] = {}
+        normalized_symlinks: dict[str, str] = {}
         parent_dirs: set[str] = set()
         for raw_path, data in files.items():
             norm = normalize_workspace_path(raw_path)
             normalized_files[norm] = data
+            for parent in PurePosixPath(norm).parents:
+                parent_str = str(parent)
+                if parent_str != ".":
+                    parent_dirs.add(parent_str)
+        for raw_path, target in (symlinks or {}).items():
+            norm = normalize_workspace_path(raw_path)
+            if not target or any(ch in target for ch in ("\x00", "\n", "\r", "\\")):
+                raise UnsafePathError(f"Unsafe symlink target for {norm!r}: {target!r}")
+            normalized_symlinks[norm] = target
             for parent in PurePosixPath(norm).parents:
                 parent_str = str(parent)
                 if parent_str != ".":
@@ -451,6 +474,18 @@ class DockerSandbox:
                 file_info.uname = "sandbox"
                 file_info.gname = "sandbox"
                 tf.addfile(file_info, io.BytesIO(data))
+
+            for link_path in sorted(normalized_symlinks):
+                sym_info = tarfile.TarInfo(name=link_path)
+                sym_info.type = tarfile.SYMTYPE
+                sym_info.mode = 0o777
+                sym_info.linkname = normalized_symlinks[link_path]
+                sym_info.size = 0
+                sym_info.uid = SANDBOX_UID
+                sym_info.gid = SANDBOX_GID
+                sym_info.uname = "sandbox"
+                sym_info.gname = "sandbox"
+                tf.addfile(sym_info)
 
         ok = container.put_archive(WORKSPACE_DIR, buf.getvalue())
         if not ok:

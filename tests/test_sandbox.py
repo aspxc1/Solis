@@ -147,7 +147,7 @@ def test_docker_sandbox_skips_symlinks_on_list_and_export() -> None:
     docker_client = docker.from_env()
     try:
         with DockerSandbox(run_id=run_id, client=docker_client) as sb:
-            sb.write_file("ok.txt", "hi\n")
+            sb.seed_files({"ok.txt": b"hi\n"}, symlinks={"alias.txt": "ok.txt"})
             plant = sb.exec(
                 [
                     "python",
@@ -160,8 +160,10 @@ def test_docker_sandbox_skips_symlinks_on_list_and_export() -> None:
             )
             assert plant.exit_code == 0
 
-            assert sb.list_files(".") == ["ok.txt"]
-            assert sb.export_files() == {"ok.txt": b"hi\n"}
+            assert sb.list_files(".") == ["alias.txt", "ok.txt"]
+            assert sb.read_file("alias.txt") == "1: hi"
+            sb.write_file("alias.txt", "updated\n")
+            assert sb.export_files() == {"ok.txt": b"updated\n"}
     finally:
         prune_orphans(docker_client, run_id=run_id)
 
@@ -557,3 +559,27 @@ def test_docker_sandbox_export_files_skips_symlinks_and_enforces_caps(
     )
     with pytest.raises(SandboxError, match="files limit"):
         sb.export_files()
+
+
+def test_docker_sandbox_seed_files_packs_symlinks() -> None:
+    captured: list[bytes] = []
+
+    class _FakeContainer:
+        def put_archive(self, path: str, data: bytes) -> bool:
+            assert path == "/workspace"
+            captured.append(data)
+            return True
+
+    sb = DockerSandbox(run_id="seed-sym-unit")
+    sb._client = object()
+    sb._container = _FakeContainer()
+    sb._started = True
+
+    sb.seed_files({"docs/README.md": b"hi\n"}, symlinks={"README.md": "docs/README.md"})
+    assert len(captured) == 1
+    with tarfile.open(fileobj=io.BytesIO(captured[0]), mode="r:") as tf:
+        members = {m.name: m for m in tf.getmembers()}
+    assert members["docs"].isdir()
+    assert members["docs/README.md"].isreg()
+    assert members["README.md"].issym()
+    assert members["README.md"].linkname == "docs/README.md"

@@ -159,6 +159,93 @@ def collect_workspace_files(
     return files
 
 
+def _safe_in_workspace_symlink_target(root_resolved: Path, link_path: Path) -> str | None:
+    try:
+        resolved = link_path.resolve(strict=True)
+    except (OSError, RuntimeError):
+        return None
+    if not resolved.is_relative_to(root_resolved):
+        return None
+    rel_target = resolved.relative_to(root_resolved)
+    if not rel_target.parts:
+        return None
+    if any(part in SEED_SKIP_DIRS or part.startswith("-") for part in rel_target.parts):
+        return None
+    if is_env_filename(rel_target.parts[-1]):
+        return None
+    return os.path.relpath(resolved, link_path.parent.resolve()).replace("\\", "/")
+
+
+def collect_workspace_symlinks(
+    root: Path,
+    *,
+    max_symlinks: int = MAX_WORKSPACE_FILES,
+) -> dict[str, str]:
+    _require_workspace_dir(root)
+    root_resolved = root.resolve()
+    git_paths = _list_git_workspace_paths(root)
+    symlinks: dict[str, str] = {}
+
+    def _add_symlink(rel_path: str, link_path: Path) -> None:
+        target = _safe_in_workspace_symlink_target(root_resolved, link_path)
+        if target is None:
+            return
+        if len(symlinks) >= max_symlinks:
+            raise ValueError(
+                f"Workspace exceeds {max_symlinks} symlinks — "
+                "pass -w <project-dir> or omit -w for an empty scratch workspace."
+            )
+        symlinks[rel_path] = target
+
+    if git_paths is not None:
+        for raw_rel in sorted(set(git_paths)):
+            try:
+                rel_path = normalize_workspace_path(raw_rel)
+            except UnsafePathError:
+                continue
+            parts = PurePosixPath(rel_path).parts
+            if any(part in SEED_SKIP_DIRS for part in parts[:-1]):
+                continue
+            if is_env_filename(parts[-1]) or any(part.startswith("-") for part in parts):
+                continue
+            cur = root
+            ancestor_is_symlink = False
+            for part in parts[:-1]:
+                cur = cur / part
+                if cur.is_symlink():
+                    ancestor_is_symlink = True
+                    break
+            if ancestor_is_symlink:
+                continue
+            leaf = cur / parts[-1]
+            if leaf.is_symlink():
+                _add_symlink(rel_path, leaf)
+        return symlinks
+
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        current_dir = Path(dirpath)
+        kept_dirs: list[str] = []
+        for dirname in sorted(dirnames):
+            if dirname in SEED_SKIP_DIRS or dirname.startswith("-"):
+                continue
+            full_dir = current_dir / dirname
+            if full_dir.is_symlink():
+                rel_path = normalize_workspace_path(full_dir.relative_to(root).as_posix())
+                _add_symlink(rel_path, full_dir)
+                continue
+            kept_dirs.append(dirname)
+        dirnames[:] = kept_dirs
+
+        for filename in sorted(filenames):
+            if is_env_filename(filename) or filename.startswith("-"):
+                continue
+            full_path = current_dir / filename
+            if full_path.is_symlink():
+                rel_path = normalize_workspace_path(full_path.relative_to(root).as_posix())
+                _add_symlink(rel_path, full_path)
+    return symlinks
+
+
 def _validate_sync_target(root: Path, raw_path: str) -> tuple[str, Path]:
     norm = validate_writable_workspace_path(raw_path)
     current = root
@@ -170,10 +257,36 @@ def _validate_sync_target(root: Path, raw_path: str) -> tuple[str, Path]:
 
 
 def _validate_writable_target(root: Path, raw_path: str) -> tuple[str, Path]:
-    norm, target = _validate_sync_target(root, raw_path)
+    norm = validate_writable_workspace_path(raw_path)
+    current = root
+    has_symlink = False
+    for part in PurePosixPath(norm).parts:
+        current = current / part
+        if current.is_symlink():
+            has_symlink = True
+            break
+
+    if has_symlink:
+        root_resolved = root.resolve()
+        try:
+            resolved = (root / norm).resolve(strict=False)
+        except (OSError, RuntimeError) as exc:
+            raise UnsafePathError(f"Refusing to follow symlink loop: {norm!r}") from exc
+        if not resolved.is_relative_to(root_resolved):
+            raise UnsafePathError(
+                f"Refusing to traverse or overwrite symlink outside workspace: {norm!r}"
+            )
+        real_rel = resolved.relative_to(root_resolved).as_posix()
+        norm = validate_writable_workspace_path(real_rel)
+        base = root_resolved
+        target = resolved
+    else:
+        base = root
+        target = current
+
     if target.exists() and target.is_dir():
         raise UnsafePathError(f"Cannot overwrite directory with file: {norm!r}")
-    parent_cur = root
+    parent_cur = base
     for parent_part in PurePosixPath(norm).parts[:-1]:
         parent_cur = parent_cur / parent_part
         if parent_cur.exists() and not parent_cur.is_dir():
@@ -261,11 +374,15 @@ class LiveHostSyncer:
         workspace: Path,
         before_files: dict[str, bytes],
         *,
+        before_symlinks: dict[str, str] | None = None,
         check_hook: PostToolHook | None,
     ) -> None:
         self.workspace = workspace
         self.before_files = before_files
         self.synced_files: dict[str, bytes] = dict(before_files)
+        self.synced_symlinks: dict[str, str] = (
+            dict(before_symlinks) if before_symlinks is not None else {}
+        )
         self.check_hook = check_hook
         self.notes: dict[str, str] = {}
         self.has_blocked_sync = False
@@ -338,13 +455,27 @@ class LiveHostSyncer:
 
     def pull_host_changes(self, sandbox: SandboxProtocol) -> SyncSummary:
         current_host = collect_workspace_files(self.workspace)
+        current_symlinks = collect_workspace_symlinks(self.workspace)
         delta = _compute_sync_summary(self.synced_files, current_host)
         to_push = {path: current_host[path] for path in delta.added + delta.modified}
-        if to_push:
-            sandbox.seed_files(to_push)
+        changed_symlinks = {
+            path: target
+            for path, target in current_symlinks.items()
+            if self.synced_symlinks.get(path) != target
+        }
+        deleted_symlinks = [
+            path for path in self.synced_symlinks if path not in current_symlinks
+        ]
+        if to_push or changed_symlinks:
+            sandbox.seed_files(to_push, symlinks=changed_symlinks or None)
+        deleted_set = set(delta.deleted)
         for path in delta.deleted:
             sandbox.delete_file(path)
+        for path in deleted_symlinks:
+            if path not in deleted_set:
+                sandbox.delete_file(path)
         self.synced_files = current_host
+        self.synced_symlinks = current_symlinks
         return delta
 
     def net_summary(self) -> SyncSummary:

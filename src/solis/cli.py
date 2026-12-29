@@ -34,7 +34,11 @@ from solis.runtime.web_search import (
     TavilySearchProvider,
     WebSearchProvider,
 )
-from solis.runtime.workspace_sync import LiveHostSyncer, collect_workspace_files
+from solis.runtime.workspace_sync import (
+    LiveHostSyncer,
+    collect_workspace_files,
+    collect_workspace_symlinks,
+)
 from solis.types import (
     BreakerConfig,
     BreakerReason,
@@ -169,12 +173,18 @@ def _cmd_run(
 
     try:
         before_files = collect_workspace_files(workspace)
+        before_symlinks = collect_workspace_symlinks(workspace)
     except (FileNotFoundError, UnsafePathError, ValueError) as exc:
         err.write(f"{exc}\n")
         return 1
 
     check_hook = None if args.no_check else make_post_edit_check_hook(DEFAULT_POST_EDIT_CHECKS)
-    syncer = LiveHostSyncer(workspace, before_files, check_hook=check_hook)
+    syncer = LiveHostSyncer(
+        workspace,
+        before_files,
+        before_symlinks=before_symlinks,
+        check_hook=check_hook,
+    )
 
     active_search: WebSearchProvider | None
     if web_search is not None:
@@ -239,7 +249,7 @@ def _cmd_run(
     with TraceStore(args.db) as store:
         try:
             with active_sandbox:
-                active_sandbox.seed_files(before_files)
+                active_sandbox.seed_files(before_files, symlinks=before_symlinks)
                 store.create_run(
                     RunRecord(
                         run_id=run_id,
