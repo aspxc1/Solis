@@ -6,12 +6,10 @@ from pathlib import Path
 
 import pytest
 
-from fakes import InMemoryFakeSandbox
 from solis.runtime.paths import UnsafePathError
 from solis.runtime.workspace_sync import (
     SyncSummary,
     collect_workspace_files,
-    collect_workspace_symlinks,
     sync_single_file,
     sync_workspace_files,
 )
@@ -151,10 +149,10 @@ def test_in_workspace_symlinks_collected_and_resolved_on_single_file_sync(
     _try_symlink(workspace / "env_link", workspace / ".env")
     _try_symlink(workspace / "dangling.txt", workspace / "missing.txt")
 
-    symlinks = collect_workspace_symlinks(workspace)
+    symlinks: dict[str, str] = {}
+    synced_files = collect_workspace_files(workspace, symlinks_out=symlinks)
     assert symlinks == {"README.md": "docs/README.md"}
 
-    synced_files = collect_workspace_files(workspace)
     delta = sync_single_file(workspace, synced_files, "README.md", b"updated\n")
     assert delta == SyncSummary(added=[], modified=["docs/README.md"], deleted=[])
     assert target.read_bytes() == b"updated\n"
@@ -166,15 +164,3 @@ def test_in_workspace_symlinks_collected_and_resolved_on_single_file_sync(
         sync_single_file(workspace, synced_files, "escape.txt", b"bad")
     with pytest.raises(UnsafePathError):
         sync_single_file(workspace, synced_files, "env_link", b"bad")
-
-
-def test_safe_in_workspace_symlink_target_and_fake_sandbox_roundtrip() -> None:
-    with InMemoryFakeSandbox(initial_files={"docs/README.md": b"hello\n"}) as sb:
-        sb.seed_files({}, symlinks={"README.md": "docs/README.md", "esc.txt": "../outside.txt"})
-        assert sb.list_files(".") == ["README.md", "docs/README.md"]
-        assert sb.read_bytes("README.md") == b"hello\n"
-        sb.write_file("README.md", "world\n")
-        assert sb.read_bytes("docs/README.md") == b"world\n"
-        assert sb.export_files() == {"docs/README.md": b"world\n"}
-        with pytest.raises(FileNotFoundError):
-            sb.read_bytes("esc.txt")

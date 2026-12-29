@@ -34,11 +34,7 @@ from solis.runtime.web_search import (
     TavilySearchProvider,
     WebSearchProvider,
 )
-from solis.runtime.workspace_sync import (
-    LiveHostSyncer,
-    collect_workspace_files,
-    collect_workspace_symlinks,
-)
+from solis.runtime.workspace_sync import LiveHostSyncer, collect_workspace_files
 from solis.types import (
     BreakerConfig,
     BreakerReason,
@@ -171,9 +167,9 @@ def _cmd_run(
     else:
         workspace = args.workspace
 
+    before_symlinks: dict[str, str] = {}
     try:
-        before_files = collect_workspace_files(workspace)
-        before_symlinks = collect_workspace_symlinks(workspace)
+        before_files = collect_workspace_files(workspace, symlinks_out=before_symlinks)
     except (FileNotFoundError, UnsafePathError, ValueError) as exc:
         err.write(f"{exc}\n")
         return 1

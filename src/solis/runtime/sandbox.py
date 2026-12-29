@@ -79,9 +79,9 @@ with open(cur, "wb") as f:
 """
 
 _DELETE_FILE_SCRIPT = _RESOLVE_PATH_SNIPPET + """
-if not os.path.exists(cur):
+if not os.path.lexists(cur):
     sys.exit(0)
-if os.path.isdir(cur):
+if not os.path.islink(cur) and os.path.isdir(cur):
     sys.exit(12)
 os.unlink(cur)
 """
@@ -426,25 +426,20 @@ class DockerSandbox:
         if not files and not symlinks:
             return
 
-        normalized_files: dict[str, bytes] = {}
+        normalized_files = {normalize_workspace_path(p): d for p, d in files.items()}
         normalized_symlinks: dict[str, str] = {}
-        parent_dirs: set[str] = set()
-        for raw_path, data in files.items():
-            norm = normalize_workspace_path(raw_path)
-            normalized_files[norm] = data
-            for parent in PurePosixPath(norm).parents:
-                parent_str = str(parent)
-                if parent_str != ".":
-                    parent_dirs.add(parent_str)
         for raw_path, target in (symlinks or {}).items():
             norm = normalize_workspace_path(raw_path)
             if not target or any(ch in target for ch in ("\x00", "\n", "\r", "\\")):
                 raise UnsafePathError(f"Unsafe symlink target for {norm!r}: {target!r}")
             normalized_symlinks[norm] = target
-            for parent in PurePosixPath(norm).parents:
-                parent_str = str(parent)
-                if parent_str != ".":
-                    parent_dirs.add(parent_str)
+
+        parent_dirs = {
+            str(parent)
+            for norm in (*normalized_files, *normalized_symlinks)
+            for parent in PurePosixPath(norm).parents
+            if str(parent) != "."
+        }
 
         sorted_dirs = sorted(
             parent_dirs,

@@ -86,13 +86,32 @@ def _list_git_workspace_paths(root: Path) -> list[str] | None:
     return paths
 
 
+def _safe_in_workspace_symlink_target(root_resolved: Path, link_path: Path) -> str | None:
+    try:
+        resolved = link_path.resolve(strict=True)
+    except (OSError, RuntimeError):
+        return None
+    if not resolved.is_relative_to(root_resolved):
+        return None
+    rel_target = resolved.relative_to(root_resolved)
+    if not rel_target.parts:
+        return None
+    if any(part in SEED_SKIP_DIRS or part.startswith("-") for part in rel_target.parts):
+        return None
+    if is_env_filename(rel_target.parts[-1]):
+        return None
+    return os.path.relpath(resolved, link_path.parent.resolve()).replace("\\", "/")
+
+
 def collect_workspace_files(
     root: Path,
     *,
     max_files: int = MAX_WORKSPACE_FILES,
     max_bytes: int = MAX_WORKSPACE_BYTES,
+    symlinks_out: dict[str, str] | None = None,
 ) -> dict[str, bytes]:
     _require_workspace_dir(root)
+    root_resolved = root.resolve() if symlinks_out is not None else None
     git_paths = _list_git_workspace_paths(root)
     files: dict[str, bytes] = {}
     total_bytes = 0
@@ -114,88 +133,18 @@ def collect_workspace_files(
         files[rel_path] = file_path.read_bytes()
         total_bytes += file_size
 
-    if git_paths is not None:
-        for raw_rel in sorted(set(git_paths)):
-            try:
-                rel_path = normalize_workspace_path(raw_rel)
-            except UnsafePathError:
-                continue
-            parts = PurePosixPath(rel_path).parts
-            if any(part in SEED_SKIP_DIRS for part in parts[:-1]):
-                continue
-            if is_env_filename(parts[-1]) or any(part.startswith("-") for part in parts):
-                continue
-            cur = root
-            has_symlink = False
-            for part in parts:
-                cur = cur / part
-                if cur.is_symlink():
-                    has_symlink = True
-                    break
-            if has_symlink or not cur.is_file():
-                continue
-            _add_file(rel_path, cur)
-        return files
-
-    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
-        current_dir = Path(dirpath)
-        kept_dirs: list[str] = []
-        for dirname in sorted(dirnames):
-            if dirname in SEED_SKIP_DIRS or dirname.startswith("-"):
-                continue
-            if (current_dir / dirname).is_symlink():
-                continue
-            kept_dirs.append(dirname)
-        dirnames[:] = kept_dirs
-
-        for filename in sorted(filenames):
-            if is_env_filename(filename) or filename.startswith("-"):
-                continue
-            full_path = current_dir / filename
-            if full_path.is_symlink() or not full_path.is_file():
-                continue
-            rel_path = normalize_workspace_path(full_path.relative_to(root).as_posix())
-            _add_file(rel_path, full_path)
-    return files
-
-
-def _safe_in_workspace_symlink_target(root_resolved: Path, link_path: Path) -> str | None:
-    try:
-        resolved = link_path.resolve(strict=True)
-    except (OSError, RuntimeError):
-        return None
-    if not resolved.is_relative_to(root_resolved):
-        return None
-    rel_target = resolved.relative_to(root_resolved)
-    if not rel_target.parts:
-        return None
-    if any(part in SEED_SKIP_DIRS or part.startswith("-") for part in rel_target.parts):
-        return None
-    if is_env_filename(rel_target.parts[-1]):
-        return None
-    return os.path.relpath(resolved, link_path.parent.resolve()).replace("\\", "/")
-
-
-def collect_workspace_symlinks(
-    root: Path,
-    *,
-    max_symlinks: int = MAX_WORKSPACE_FILES,
-) -> dict[str, str]:
-    _require_workspace_dir(root)
-    root_resolved = root.resolve()
-    git_paths = _list_git_workspace_paths(root)
-    symlinks: dict[str, str] = {}
-
     def _add_symlink(rel_path: str, link_path: Path) -> None:
+        if symlinks_out is None or root_resolved is None:
+            return
         target = _safe_in_workspace_symlink_target(root_resolved, link_path)
         if target is None:
             return
-        if len(symlinks) >= max_symlinks:
+        if len(symlinks_out) >= max_files:
             raise ValueError(
-                f"Workspace exceeds {max_symlinks} symlinks — "
+                f"Workspace exceeds {max_files} symlinks — "
                 "pass -w <project-dir> or omit -w for an empty scratch workspace."
             )
-        symlinks[rel_path] = target
+        symlinks_out[rel_path] = target
 
     if git_paths is not None:
         for raw_rel in sorted(set(git_paths)):
@@ -209,18 +158,20 @@ def collect_workspace_symlinks(
             if is_env_filename(parts[-1]) or any(part.startswith("-") for part in parts):
                 continue
             cur = root
-            ancestor_is_symlink = False
+            has_symlink_ancestor = False
             for part in parts[:-1]:
                 cur = cur / part
                 if cur.is_symlink():
-                    ancestor_is_symlink = True
+                    has_symlink_ancestor = True
                     break
-            if ancestor_is_symlink:
+            if has_symlink_ancestor:
                 continue
             leaf = cur / parts[-1]
             if leaf.is_symlink():
                 _add_symlink(rel_path, leaf)
-        return symlinks
+            elif leaf.is_file():
+                _add_file(rel_path, leaf)
+        return files
 
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
         current_dir = Path(dirpath)
@@ -243,7 +194,10 @@ def collect_workspace_symlinks(
             if full_path.is_symlink():
                 rel_path = normalize_workspace_path(full_path.relative_to(root).as_posix())
                 _add_symlink(rel_path, full_path)
-    return symlinks
+            elif full_path.is_file():
+                rel_path = normalize_workspace_path(full_path.relative_to(root).as_posix())
+                _add_file(rel_path, full_path)
+    return files
 
 
 def _validate_sync_target(root: Path, raw_path: str) -> tuple[str, Path]:
@@ -454,8 +408,8 @@ class LiveHostSyncer:
         self.has_blocked_sync = False
 
     def pull_host_changes(self, sandbox: SandboxProtocol) -> SyncSummary:
-        current_host = collect_workspace_files(self.workspace)
-        current_symlinks = collect_workspace_symlinks(self.workspace)
+        current_symlinks: dict[str, str] = {}
+        current_host = collect_workspace_files(self.workspace, symlinks_out=current_symlinks)
         delta = _compute_sync_summary(self.synced_files, current_host)
         to_push = {path: current_host[path] for path in delta.added + delta.modified}
         changed_symlinks = {
@@ -466,14 +420,10 @@ class LiveHostSyncer:
         deleted_symlinks = [
             path for path in self.synced_symlinks if path not in current_symlinks
         ]
+        for path in sorted(set(delta.deleted) | set(deleted_symlinks)):
+            sandbox.delete_file(path)
         if to_push or changed_symlinks:
             sandbox.seed_files(to_push, symlinks=changed_symlinks or None)
-        deleted_set = set(delta.deleted)
-        for path in delta.deleted:
-            sandbox.delete_file(path)
-        for path in deleted_symlinks:
-            if path not in deleted_set:
-                sandbox.delete_file(path)
         self.synced_files = current_host
         self.synced_symlinks = current_symlinks
         return delta

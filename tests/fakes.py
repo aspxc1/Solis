@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import fnmatch
-import posixpath
 import re
 from collections import deque
 from collections.abc import Callable, Sequence
@@ -44,7 +43,6 @@ class InMemoryFakeSandbox:
             dict(initial_files) if initial_files is not None else {}
         )
         self._files: dict[str, bytes] = {}
-        self._symlinks: dict[str, str] = {}
         self._exec_queue: deque[ExecResult] = deque(exec_results or [])
         self._exec_handler = exec_handler
         self._image_id = image_id
@@ -71,28 +69,13 @@ class InMemoryFakeSandbox:
         if self._started:
             return
         self._files = {}
-        self._symlinks = {}
         self._started = True
         if self._initial_files:
             self.seed_files(self._initial_files)
 
     def close(self) -> None:
         self._files.clear()
-        self._symlinks.clear()
         self._started = False
-
-    def _resolve_symlink(self, norm: str) -> str | None:
-        cur = norm
-        for _ in range(8):
-            target = self._symlinks.get(cur)
-            if target is None:
-                return cur
-            parent = PurePosixPath(cur).parent.as_posix()
-            joined = posixpath.normpath(posixpath.join(parent, target))
-            if joined.startswith("/") or joined == ".." or joined.startswith("../"):
-                return None
-            cur = joined
-        return None
 
     def seed_files(
         self,
@@ -106,12 +89,6 @@ class InMemoryFakeSandbox:
             norm = normalize_workspace_path(raw_path)
             staged[norm] = data
         self._files.update(staged)
-        if symlinks:
-            staged_links: dict[str, str] = {}
-            for raw_path, target in symlinks.items():
-                norm = normalize_workspace_path(raw_path)
-                staged_links[norm] = target
-            self._symlinks.update(staged_links)
 
     def export_files(self) -> dict[str, bytes]:
         self._require_started()
@@ -120,10 +97,9 @@ class InMemoryFakeSandbox:
     def read_bytes(self, path: str) -> bytes:
         self._require_started()
         norm = normalize_workspace_path(path)
-        resolved = self._resolve_symlink(norm)
-        if resolved is None or resolved not in self._files:
+        if norm not in self._files:
             raise FileNotFoundError(norm)
-        return self._files[resolved]
+        return self._files[norm]
 
     def read_file(
         self,
@@ -138,29 +114,20 @@ class InMemoryFakeSandbox:
     def write_file(self, path: str, content: str) -> None:
         self._require_started()
         norm = normalize_workspace_path(path)
-        resolved = self._resolve_symlink(norm)
-        if resolved is None:
-            raise FileNotFoundError(norm)
-        self._files[resolved] = content.encode("utf-8")
+        self._files[norm] = content.encode("utf-8")
 
     def delete_file(self, path: str) -> None:
         self._require_started()
         norm = normalize_workspace_path(path)
         self._files.pop(norm, None)
-        self._symlinks.pop(norm, None)
 
     def list_files(self, path: str = ".") -> list[str]:
         self._require_started()
         norm = normalize_workspace_path(path, allow_root=True)
-        visible = set(self._files.keys())
-        for link_path in self._symlinks:
-            resolved = self._resolve_symlink(link_path)
-            if resolved is not None and resolved in self._files:
-                visible.add(link_path)
         if norm == ".":
-            return sorted(visible)
+            return sorted(self._files.keys())
         prefix = f"{norm}/"
-        return sorted(file_path for file_path in visible if file_path.startswith(prefix))
+        return sorted(file_path for file_path in self._files if file_path.startswith(prefix))
 
     def search_files(
         self,
