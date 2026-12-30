@@ -60,9 +60,13 @@ def test_docker_sandbox_lifecycle_and_uid1000_editability() -> None:
 
             exported = sb.export_files()
             assert exported == {"src/app.py": b"x = 10\ny = 20\nz = 30\n"}
+            assert sb.export_files(["src/app.py"]) == exported
+            hashes = sb.file_hashes()
+            assert list(hashes.keys()) == ["src/app.py"]
 
             sb.delete_file("src/app.py")
             assert sb.export_files() == {}
+            assert sb.file_hashes() == {}
             sb.delete_file("src/app.py")
 
         assert (
@@ -467,9 +471,6 @@ def test_docker_sandbox_export_files_skips_symlinks_and_enforces_caps(
     def _make_tar(entries: list[tuple[str, bytes, bytes]]) -> bytes:
         buf = io.BytesIO()
         with tarfile.open(fileobj=buf, mode="w") as tf:
-            root = tarfile.TarInfo(name="workspace/")
-            root.type = tarfile.DIRTYPE
-            tf.addfile(root)
             for name, tar_type, payload in entries:
                 info = tarfile.TarInfo(name=name)
                 info.type = tar_type
@@ -481,26 +482,51 @@ def test_docker_sandbox_export_files_skips_symlinks_and_enforces_caps(
                     tf.addfile(info, io.BytesIO(payload))
         return buf.getvalue()
 
-    class _FakeContainer:
+    class _FakeAPI:
         def __init__(self, tar_bytes: bytes) -> None:
             self._tar_bytes = tar_bytes
+            self.cmds: list[list[str]] = []
 
-        def get_archive(self, path: str) -> tuple[list[bytes], dict[str, object]]:
-            return [self._tar_bytes], {}
+        def exec_create(self, container_id: str, **kwargs: object) -> dict[str, str]:
+            cmd = kwargs["cmd"]
+            assert isinstance(cmd, list)
+            self.cmds.append([str(part) for part in cmd])
+            return {"Id": "exec-1"}
+
+        def exec_start(
+            self, exec_id: str, *, stream: bool, demux: bool
+        ) -> list[tuple[bytes, bytes]]:
+            return [(self._tar_bytes, b"")]
+
+        def exec_inspect(self, exec_id: str) -> dict[str, int]:
+            return {"ExitCode": 0}
+
+    class _FakeClient:
+        def __init__(self, api: _FakeAPI) -> None:
+            self.api = api
+
+    class _FakeContainer:
+        id = "ctr-export"
 
     sb = DockerSandbox(run_id="export-unit")
-    sb._client = object()
-    sb._started = True
-
-    sb._container = _FakeContainer(
+    api = _FakeAPI(
         _make_tar(
             [
-                ("workspace/ok.py", tarfile.REGTYPE, b"x = 1\n"),
-                ("workspace/link", tarfile.SYMTYPE, b"/etc/passwd"),
+                ("ok.py", tarfile.REGTYPE, b"x = 1\n"),
+                ("link", tarfile.SYMTYPE, b"/etc/passwd"),
             ]
         )
     )
+    sb._client = _FakeClient(api)
+    sb._container = _FakeContainer()
+    sb._started = True
+
+    assert sb.export_files([]) == {}
+    assert api.cmds == []
+
     assert sb.export_files() == {"ok.py": b"x = 1\n"}
+    assert sb.export_files(["ok.py"]) == {"ok.py": b"x = 1\n"}
+    assert api.cmds[-1][-1] == "ok.py"
 
     monkeypatch.setattr(sandbox_mod, "MAX_WORKSPACE_BYTES", 4)
     with pytest.raises(SandboxError, match="MB limit"):
@@ -508,16 +534,57 @@ def test_docker_sandbox_export_files_skips_symlinks_and_enforces_caps(
 
     monkeypatch.setattr(sandbox_mod, "MAX_WORKSPACE_BYTES", 1024 * 1024)
     monkeypatch.setattr(sandbox_mod, "MAX_WORKSPACE_FILES", 1)
-    sb._container = _FakeContainer(
-        _make_tar(
-            [
-                ("workspace/a.py", tarfile.REGTYPE, b"a"),
-                ("workspace/b.py", tarfile.REGTYPE, b"b"),
-            ]
-        )
+    api._tar_bytes = _make_tar(
+        [
+            ("a.py", tarfile.REGTYPE, b"a"),
+            ("b.py", tarfile.REGTYPE, b"b"),
+        ]
     )
     with pytest.raises(SandboxError, match="files limit"):
         sb.export_files()
+
+
+def test_docker_sandbox_file_hashes_and_limit() -> None:
+    responses: list[tuple[bytes, bytes, int]] = [
+        (b'{"a.py": "abc123"}', b"", 0),
+        (b"", b"", 13),
+    ]
+    recorded_cmds: list[list[str]] = []
+
+    class _FakeAPI:
+        def exec_create(self, container_id: str, **kwargs: object) -> dict[str, str]:
+            cmd = kwargs["cmd"]
+            assert isinstance(cmd, list)
+            recorded_cmds.append([str(part) for part in cmd])
+            return {"Id": f"exec-{len(recorded_cmds)}"}
+
+        def exec_start(
+            self, exec_id: str, *, stream: bool, demux: bool
+        ) -> list[tuple[bytes, bytes]]:
+            stdout, stderr, _ = responses[int(exec_id.split("-")[1]) - 1]
+            return [(stdout, stderr)]
+
+        def exec_inspect(self, exec_id: str) -> dict[str, int]:
+            _, _, code = responses[int(exec_id.split("-")[1]) - 1]
+            return {"ExitCode": code}
+
+    class _FakeClient:
+        def __init__(self) -> None:
+            self.api = _FakeAPI()
+
+    class _FakeContainer:
+        id = "ctr-hash"
+
+    sb = DockerSandbox(run_id="hash-unit")
+    sb._client = _FakeClient()
+    sb._container = _FakeContainer()
+    sb._started = True
+
+    assert sb.file_hashes(skip_dirs={"__pycache__", ".venv"}) == {"a.py": "abc123"}
+    assert recorded_cmds[0][-2:] == [".venv", "__pycache__"]
+
+    with pytest.raises(SandboxError, match="files limit"):
+        sb.file_hashes()
 
 
 def test_docker_sandbox_seed_files_packs_symlinks() -> None:

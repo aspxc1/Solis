@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import hashlib
 from collections import deque
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
+from pathlib import PurePosixPath
 from typing import Self
 
 from solis.runtime.packages import PackageManager, validate_package_specs
@@ -32,6 +34,7 @@ class InMemoryFakeSandbox:
         self._image_id = image_id
         self._started = False
         self.exec_history: list[list[str]] = []
+        self.export_calls: list[list[str] | None] = []
         self.installed_packages: list[tuple[PackageManager, list[str]]] = []
 
     @property
@@ -74,9 +77,27 @@ class InMemoryFakeSandbox:
             staged[norm] = data
         self._files.update(staged)
 
-    def export_files(self) -> dict[str, bytes]:
+    def file_hashes(self, *, skip_dirs: Iterable[str] = ()) -> dict[str, str]:
         self._require_started()
-        return dict(self._files)
+        skipped = set(skip_dirs)
+        hashes: dict[str, str] = {}
+        for path, data in sorted(self._files.items()):
+            if skipped and any(part in skipped for part in PurePosixPath(path).parts[:-1]):
+                continue
+            hashes[path] = hashlib.sha256(data).hexdigest()
+        return hashes
+
+    def export_files(self, paths: Sequence[str] | None = None) -> dict[str, bytes]:
+        self._require_started()
+        self.export_calls.append(None if paths is None else list(paths))
+        if paths is None:
+            return dict(self._files)
+        exported: dict[str, bytes] = {}
+        for raw_path in paths:
+            norm = normalize_workspace_path(raw_path)
+            if norm in self._files:
+                exported[norm] = self._files[norm]
+        return exported
 
     def read_bytes(self, path: str) -> bytes:
         self._require_started()

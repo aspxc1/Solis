@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import io
+import json
 import tarfile
 import threading
 import time
@@ -37,6 +38,8 @@ SANDBOX_GID = 1000
 
 _EXIT_NOT_FOUND = 11
 _EXIT_WRONG_TYPE = 12
+_EXIT_LIMIT_EXCEEDED = 13
+_EXPORT_BATCH_SIZE = 500
 _HARD_TIMEOUT_GRACE_S = 5.0
 _BUILD_ERROR_MAX_CHARS = 600
 
@@ -74,6 +77,64 @@ if not os.path.lexists(cur):
 if not os.path.islink(cur) and os.path.isdir(cur):
     sys.exit(12)
 os.unlink(cur)
+"""
+
+_HASH_FILES_SCRIPT = """
+import hashlib, json, os, sys
+root = sys.argv[1]
+max_files = int(sys.argv[2])
+skip_dirs = set(sys.argv[3:])
+hashes = {}
+for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+    dirnames[:] = sorted(
+        d for d in dirnames
+        if d not in skip_dirs and not os.path.islink(os.path.join(dirpath, d))
+    )
+    for fname in sorted(filenames):
+        full = os.path.join(dirpath, fname)
+        if os.path.islink(full) or not os.path.isfile(full):
+            continue
+        if len(hashes) >= max_files:
+            sys.exit(13)
+        h = hashlib.sha256()
+        with open(full, "rb") as f:
+            while True:
+                chunk = f.read(65536)
+                if not chunk:
+                    break
+                h.update(chunk)
+        rel = os.path.relpath(full, root).replace(os.sep, "/")
+        hashes[rel] = h.hexdigest()
+sys.stdout.write(json.dumps(hashes))
+"""
+
+_EXPORT_FILES_SCRIPT = """
+import os, sys, tarfile
+root = sys.argv[1]
+requested = sys.argv[2:]
+root_real = os.path.realpath(root)
+if requested:
+    candidates = requested
+else:
+    candidates = []
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        dirnames[:] = sorted(
+            d for d in dirnames if not os.path.islink(os.path.join(dirpath, d))
+        )
+        for fname in sorted(filenames):
+            full = os.path.join(dirpath, fname)
+            if os.path.islink(full) or not os.path.isfile(full):
+                continue
+            candidates.append(os.path.relpath(full, root).replace(os.sep, "/"))
+with tarfile.open(fileobj=sys.stdout.buffer, mode="w|") as tf:
+    for rel in candidates:
+        full = os.path.join(root, rel)
+        if os.path.islink(full) or not os.path.isfile(full):
+            continue
+        real = os.path.realpath(full)
+        if not real.startswith(root_real + os.sep):
+            continue
+        tf.add(full, arcname=rel, recursive=False)
 """
 
 
@@ -199,7 +260,9 @@ class SandboxProtocol(Protocol):
         symlinks: dict[str, str] | None = None,
     ) -> None: ...
 
-    def export_files(self) -> dict[str, bytes]: ...
+    def file_hashes(self, *, skip_dirs: Iterable[str] = ()) -> dict[str, str]: ...
+
+    def export_files(self, paths: Sequence[str] | None = None) -> dict[str, bytes]: ...
 
     def read_bytes(self, path: str) -> bytes: ...
 
@@ -436,43 +499,112 @@ class DockerSandbox:
         if not ok:
             raise SandboxError("Docker put_archive into /workspace returned False")
 
-    def export_files(self) -> dict[str, bytes]:
-        _, container = self._require_started()
-        chunks, _ = container.get_archive(WORKSPACE_DIR)
-        max_raw_bytes = MAX_WORKSPACE_BYTES + MAX_WORKSPACE_FILES * 1024 + 65_536
-        buf = bytearray()
-        for chunk in chunks:
-            if len(buf) + len(chunk) > max_raw_bytes:
-                limit_mb = MAX_WORKSPACE_BYTES // (1024 * 1024)
-                raise SandboxError(f"Sandbox export exceeds {limit_mb} MB limit")
-            buf.extend(chunk)
+    def file_hashes(self, *, skip_dirs: Iterable[str] = ()) -> dict[str, str]:
+        self._require_started()
+        res = self._exec_raw(
+            [
+                "python",
+                "-c",
+                _HASH_FILES_SCRIPT,
+                WORKSPACE_DIR,
+                str(MAX_WORKSPACE_FILES),
+                *sorted(set(skip_dirs)),
+            ],
+            timeout_s=self.config.default_timeout_s,
+            max_output_bytes=None,
+            check_oom=False,
+        )
+        if res.exit_code == _EXIT_LIMIT_EXCEEDED:
+            raise SandboxError(f"Sandbox export exceeds {MAX_WORKSPACE_FILES} files limit")
+        if res.exit_code != 0:
+            raise SandboxError(f"file_hashes failed ({res.exit_code}): {res.stderr}")
+        parsed: object = json.loads(res.stdout)
+        if not isinstance(parsed, dict):
+            raise SandboxError("file_hashes helper returned non-dict payload")
+        return {str(k): str(v) for k, v in parsed.items()}
+
+    def _exec_binary(
+        self,
+        argv: list[str],
+        *,
+        max_stdout_bytes: int,
+    ) -> tuple[bytes, bytes, int, bool]:
+        client, container = self._require_started()
+        api = client.api
+        wrapped_cmd = ["timeout", "-k", "2s", f"{self.config.default_timeout_s:.3f}s", *argv]
+        exec_id = str(
+            api.exec_create(
+                container.id,
+                cmd=wrapped_cmd,
+                workdir=WORKSPACE_DIR,
+                user=f"{SANDBOX_UID}:{SANDBOX_GID}",
+                stdout=True,
+                stderr=True,
+            )["Id"]
+        )
+        stream = api.exec_start(exec_id, stream=True, demux=True)
+        stdout_raw, stderr_raw, stdout_truncated, _ = _collect_bounded_stream(
+            stream,
+            max_output_bytes=max_stdout_bytes,
+        )
+        inspect_data = api.exec_inspect(exec_id)
+        raw_code = inspect_data.get("ExitCode")
+        exit_code = int(raw_code) if isinstance(raw_code, int) else 1
+        return stdout_raw, stderr_raw, exit_code, stdout_truncated
+
+    def export_files(self, paths: Sequence[str] | None = None) -> dict[str, bytes]:
+        self._require_started()
+        batches: list[list[str]]
+        if paths is not None:
+            normalized = sorted({normalize_workspace_path(p) for p in paths})
+            if not normalized:
+                return {}
+            if len(normalized) > MAX_WORKSPACE_FILES:
+                raise SandboxError(f"Sandbox export exceeds {MAX_WORKSPACE_FILES} files limit")
+            batches = [
+                normalized[i : i + _EXPORT_BATCH_SIZE]
+                for i in range(0, len(normalized), _EXPORT_BATCH_SIZE)
+            ]
+        else:
+            batches = [[]]
 
         files: dict[str, bytes] = {}
         total_bytes = 0
-        try:
-            with tarfile.open(fileobj=io.BytesIO(buf), mode="r|") as tf:
-                for member in tf:
-                    if not member.isreg():
-                        continue
-                    norm_member = normalize_workspace_path(member.name, allow_root=True)
-                    if not norm_member.startswith("workspace/"):
-                        continue
-                    rel_path = norm_member.removeprefix("workspace/")
-                    if len(files) >= MAX_WORKSPACE_FILES:
-                        raise SandboxError(
-                            f"Sandbox export exceeds {MAX_WORKSPACE_FILES} files limit"
-                        )
-                    if member.size < 0 or total_bytes + member.size > MAX_WORKSPACE_BYTES:
-                        limit_mb = MAX_WORKSPACE_BYTES // (1024 * 1024)
-                        raise SandboxError(f"Sandbox export exceeds {limit_mb} MB limit")
-                    extracted = tf.extractfile(member)
-                    if extracted is None:
-                        continue
-                    data = extracted.read()
-                    files[rel_path] = data
-                    total_bytes += len(data)
-        except (tarfile.TarError, EOFError, OSError) as exc:
-            raise SandboxError(f"Failed to read sandbox archive: {exc}") from exc
+        limit_mb = MAX_WORKSPACE_BYTES // (1024 * 1024)
+        for batch in batches:
+            max_raw_bytes = (
+                (MAX_WORKSPACE_BYTES - total_bytes) + MAX_WORKSPACE_FILES * 1024 + 65_536
+            )
+            raw_tar, stderr_raw, exit_code, truncated = self._exec_binary(
+                ["python", "-c", _EXPORT_FILES_SCRIPT, WORKSPACE_DIR, *batch],
+                max_stdout_bytes=max_raw_bytes,
+            )
+            if truncated:
+                raise SandboxError(f"Sandbox export exceeds {limit_mb} MB limit")
+            if exit_code != 0:
+                detail = stderr_raw.decode("utf-8", errors="replace")
+                raise SandboxError(f"export_files failed ({exit_code}): {detail}")
+
+            try:
+                with tarfile.open(fileobj=io.BytesIO(raw_tar), mode="r|") as tf:
+                    for member in tf:
+                        if not member.isreg():
+                            continue
+                        rel_path = normalize_workspace_path(member.name)
+                        if len(files) >= MAX_WORKSPACE_FILES:
+                            raise SandboxError(
+                                f"Sandbox export exceeds {MAX_WORKSPACE_FILES} files limit"
+                            )
+                        if member.size < 0 or total_bytes + member.size > MAX_WORKSPACE_BYTES:
+                            raise SandboxError(f"Sandbox export exceeds {limit_mb} MB limit")
+                        extracted = tf.extractfile(member)
+                        if extracted is None:
+                            continue
+                        data = extracted.read()
+                        files[rel_path] = data
+                        total_bytes += len(data)
+            except (tarfile.TarError, EOFError, OSError) as exc:
+                raise SandboxError(f"Failed to read sandbox archive: {exc}") from exc
         return files
 
     def _run_fs_script(

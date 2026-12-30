@@ -6,13 +6,15 @@ from pathlib import Path
 
 import pytest
 
+from fakes import InMemoryFakeSandbox
 from solis.runtime.paths import UnsafePathError
 from solis.runtime.workspace_sync import (
+    LiveHostSyncer,
     SyncSummary,
     collect_workspace_files,
     sync_single_file,
-    sync_workspace_files,
 )
+from solis.types import ToolCall, ToolResult
 
 
 def _try_symlink(link_path: Path, target: Path, *, target_is_directory: bool = False) -> bool:
@@ -92,42 +94,65 @@ def test_collect_workspace_files_enforces_size_caps(tmp_path: Path) -> None:
         collect_workspace_files(big_ws, max_bytes=8)
 
 
-def test_sync_workspace_files_writes_deletes_and_rejects_unsafe(tmp_path: Path) -> None:
+def test_live_host_syncer_diff_export_skips_unchanged_and_blocks_unsafe(
+    tmp_path: Path,
+) -> None:
     workspace = tmp_path / "repo"
     workspace.mkdir()
     (workspace / "keep.py").write_bytes(b"same\n")
     (workspace / "edit.py").write_bytes(b"old\n")
     (workspace / "remove.py").write_bytes(b"bye\n")
 
-    before = {
-        "keep.py": b"same\n",
-        "edit.py": b"old\n",
-        "remove.py": b"bye\n",
-    }
-    after = {
-        "keep.py": b"same\n",
-        "edit.py": b"new\n",
-        "nested/add.py": b"added\n",
-    }
-    summary = sync_workspace_files(workspace, before, after)
-    assert summary == SyncSummary(
-        added=["nested/add.py"],
-        modified=["edit.py"],
-        deleted=["remove.py"],
-    )
-    assert (workspace / "edit.py").read_bytes() == b"new\n"
-    assert (workspace / "nested" / "add.py").read_bytes() == b"added\n"
-    assert not (workspace / "remove.py").exists()
+    before = collect_workspace_files(workspace)
+    syncer = LiveHostSyncer(workspace, before, check_hook=None)
+    cmd_call = ToolCall(id="c1", name="run_command", arguments={"command": "echo hi"})
+    ok_res = ToolResult(tool_call_id="c1", tool_name="run_command", output="exit_code: 0")
 
-    for bad_path in (".git/config", ".env", ".env.prod", "../escape.py"):
-        with pytest.raises(UnsafePathError):
-            sync_workspace_files(workspace, {}, {bad_path: b"bad"})
+    with InMemoryFakeSandbox(initial_files=before) as sb:
+        # 1. Non-mutating command skips export_files entirely.
+        syncer.post_tool_hook(cmd_call, ok_res, sb)
+        assert sb.export_calls == []
 
-    outside = tmp_path / "outside.txt"
-    outside.write_bytes(b"orig")
-    if _try_symlink(workspace / "sym.py", outside):
-        with pytest.raises(UnsafePathError):
-            sync_workspace_files(workspace, {}, {"sym.py": b"overwrite"})
+        # 2. Mutating command fetches only changed non-cache files.
+        sb.write_file("edit.py", "new\n")
+        sb.write_file("nested/add.py", "added\n")
+        sb.write_file("__pycache__/mod.pyc", "cache")
+        sb.delete_file("remove.py")
+        syncer.post_tool_hook(cmd_call, ok_res, sb)
+        assert sb.export_calls == [["edit.py", "nested/add.py"]]
+        assert (workspace / "edit.py").read_bytes() == b"new\n"
+        assert (workspace / "nested" / "add.py").read_bytes() == b"added\n"
+        assert not (workspace / "remove.py").exists()
+        assert not (workspace / "__pycache__").exists()
+        assert syncer.notes["c1"] == "synced +1 ~1 -1"
+
+        # 3. Delete-only command skips export_files entirely.
+        sb.export_calls.clear()
+        sb.delete_file("nested/add.py")
+        syncer.post_tool_hook(cmd_call, ok_res, sb)
+        assert sb.export_calls == []
+        assert not (workspace / "nested" / "add.py").exists()
+
+        # 4. Unsafe path blocks entire batch BEFORE export_files and without partial writes.
+        outside = tmp_path / "outside.txt"
+        outside.write_bytes(b"orig")
+        unsafe_paths = [".git/config", ".env", ".env.prod"]
+        if _try_symlink(workspace / "sym.py", outside):
+            unsafe_paths.append("sym.py")
+        for bad_path in unsafe_paths:
+            sb.export_calls.clear()
+            sb.write_file("edit.py", "blocked\n")
+            sb.write_file(bad_path, "bad")
+            blocked_res = syncer.post_tool_hook(cmd_call, ok_res, sb)
+            assert "host sync blocked" in blocked_res.output
+            assert syncer.has_blocked_sync is True
+            assert sb.export_calls == []
+            assert (workspace / "edit.py").read_bytes() == b"new\n"
+            sb.delete_file(bad_path)
+
+        syncer.finalize(sb)
+        assert syncer.has_blocked_sync is False
+        assert (workspace / "edit.py").read_bytes() == b"blocked\n"
 
 
 def test_in_workspace_symlinks_collected_and_resolved_on_single_file_sync(

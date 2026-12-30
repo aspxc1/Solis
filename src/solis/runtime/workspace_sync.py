@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import os
 import subprocess
 from dataclasses import dataclass
@@ -37,12 +38,12 @@ class SyncSummary:
         return len(self.added) + len(self.modified) + len(self.deleted)
 
 
-def _filter_cache_files(files: dict[str, bytes]) -> dict[str, bytes]:
-    return {
-        path: data
-        for path, data in files.items()
-        if not any(part in CACHE_SKIP_DIRS for part in PurePosixPath(path).parts[:-1])
-    }
+def _sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _is_cache_path(rel_path: str) -> bool:
+    return any(part in CACHE_SKIP_DIRS for part in PurePosixPath(rel_path).parts[:-1])
 
 
 def _require_workspace_dir(root: Path) -> None:
@@ -248,45 +249,6 @@ def _validate_writable_target(root: Path, raw_path: str) -> tuple[str, Path]:
     return norm, target
 
 
-def sync_workspace_files(
-    root: Path,
-    before: dict[str, bytes],
-    after: dict[str, bytes],
-) -> SyncSummary:
-    _require_workspace_dir(root)
-    to_write: list[tuple[str, Path, bytes, bool]] = []
-    to_delete: list[tuple[str, Path]] = []
-
-    for raw_path in sorted(set(before) | set(after)):
-        if before.get(raw_path) == after.get(raw_path):
-            continue
-        if raw_path not in after:
-            norm, target = _validate_sync_target(root, raw_path)
-            to_delete.append((norm, target))
-            continue
-        norm, target = _validate_writable_target(root, raw_path)
-        to_write.append((norm, target, after[raw_path], raw_path not in before))
-
-    added: list[str] = []
-    modified: list[str] = []
-    deleted: list[str] = []
-
-    for norm, target, data, is_added in to_write:
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(data)
-        if is_added:
-            added.append(norm)
-        else:
-            modified.append(norm)
-
-    for norm, target in to_delete:
-        if target.exists() and target.is_file() and not target.is_symlink():
-            target.unlink()
-        deleted.append(norm)
-
-    return SyncSummary(added=added, modified=modified, deleted=deleted)
-
-
 def _compute_sync_summary(before: dict[str, bytes], after: dict[str, bytes]) -> SyncSummary:
     added: list[str] = []
     modified: list[str] = []
@@ -334,6 +296,9 @@ class LiveHostSyncer:
         self.workspace = workspace
         self.before_files = before_files
         self.synced_files: dict[str, bytes] = dict(before_files)
+        self.synced_hashes: dict[str, str] = {
+            path: _sha256(data) for path, data in before_files.items()
+        }
         self.synced_symlinks: dict[str, str] = (
             dict(before_symlinks) if before_symlinks is not None else {}
         )
@@ -378,12 +343,13 @@ class LiveHostSyncer:
                     action_hint="remove or avoid the unsafe path so edits can sync to host",
                 )
             if delta.changed_count > 0:
+                for path in delta.added + delta.modified:
+                    self.synced_hashes[path] = _sha256(self.synced_files[path])
                 self.notes[call.id] = "synced"
             return updated
         if call.name == "run_command":
-            current_after = _filter_cache_files(sb.export_files())
             try:
-                delta = sync_workspace_files(self.workspace, self.synced_files, current_after)
+                delta = self._sync_from_sandbox(sb)
             except UnsafePathError as exc:
                 return self._record_blocked_sync(
                     call.id,
@@ -391,7 +357,6 @@ class LiveHostSyncer:
                     updated,
                     action_hint="remove or undo the unsafe file so edits can sync to host",
                 )
-            self.synced_files = current_after
             self.has_blocked_sync = False
             if delta.changed_count > 0:
                 self.notes[call.id] = (
@@ -399,12 +364,61 @@ class LiveHostSyncer:
                 )
         return updated
 
+    def _sync_from_sandbox(self, sandbox: SandboxProtocol) -> SyncSummary:
+        _require_workspace_dir(self.workspace)
+        after_hashes = sandbox.file_hashes(skip_dirs=CACHE_SKIP_DIRS)
+        changed_paths = sorted(
+            path for path, digest in after_hashes.items() if self.synced_hashes.get(path) != digest
+        )
+        deleted_paths = sorted(
+            path
+            for path in self.synced_hashes
+            if path not in after_hashes and not _is_cache_path(path)
+        )
+        if not changed_paths and not deleted_paths:
+            return SyncSummary(added=[], modified=[], deleted=[])
+
+        to_write: list[tuple[str, str, Path, bool]] = []
+        for raw_path in changed_paths:
+            norm, target = _validate_writable_target(self.workspace, raw_path)
+            to_write.append((raw_path, norm, target, raw_path not in self.synced_hashes))
+
+        to_delete: list[tuple[str, str, Path]] = []
+        for raw_path in deleted_paths:
+            norm, target = _validate_sync_target(self.workspace, raw_path)
+            to_delete.append((raw_path, norm, target))
+
+        fetched = sandbox.export_files(changed_paths) if changed_paths else {}
+
+        added: list[str] = []
+        modified: list[str] = []
+        deleted: list[str] = []
+        for raw_path, norm, target, is_added in to_write:
+            data = fetched.get(raw_path)
+            if data is None:
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(data)
+            self.synced_files[raw_path] = data
+            self.synced_hashes[raw_path] = after_hashes[raw_path]
+            if is_added:
+                added.append(norm)
+            else:
+                modified.append(norm)
+
+        for raw_path, norm, target in to_delete:
+            if target.exists() and target.is_file() and not target.is_symlink():
+                target.unlink()
+            self.synced_files.pop(raw_path, None)
+            self.synced_hashes.pop(raw_path, None)
+            deleted.append(norm)
+
+        return SyncSummary(added=added, modified=modified, deleted=deleted)
+
     def finalize(self, sandbox: SandboxProtocol) -> None:
         if not self.has_blocked_sync:
             return
-        after_files = _filter_cache_files(sandbox.export_files())
-        sync_workspace_files(self.workspace, self.synced_files, after_files)
-        self.synced_files = after_files
+        self._sync_from_sandbox(sandbox)
         self.has_blocked_sync = False
 
     def pull_host_changes(self, sandbox: SandboxProtocol) -> SyncSummary:
@@ -424,6 +438,10 @@ class LiveHostSyncer:
             sandbox.delete_file(path)
         if to_push or changed_symlinks:
             sandbox.seed_files(to_push, symlinks=changed_symlinks or None)
+        for path in delta.deleted:
+            self.synced_hashes.pop(path, None)
+        for path, data in to_push.items():
+            self.synced_hashes[path] = _sha256(data)
         self.synced_files = current_host
         self.synced_symlinks = current_symlinks
         return delta

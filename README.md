@@ -74,7 +74,7 @@ Inside a session:
 - `/exit` (or `/quit`): Close the session and tear down the sandbox container, volume, and any ephemeral package images.
 - `Ctrl+C`: Interrupt the current turn while keeping the session alive.
 
-**Live two-way host sync:** Regular-file changes written by `write_file` or `edit_file` sync back to the host immediately (single-file sync), and changes produced by `run_command` sync after the command finishes (excluding cache directories like `.venv`, `__pycache__`, and `node_modules`). Before each new prompt, edits or deletions made on the host are pulled back into the sandbox. In-workspace symlinks are seeded as symlinks (and single-file edits through them resolve to their real in-workspace target); escaping symlinks, `.git/`, `.env*`, and traversal paths are refused and reported to the model.
+**Live two-way host sync:** Regular-file changes written by `write_file` or `edit_file` sync back to the host immediately (single-file sync). After `run_command` finishes, Solis hashes `/workspace` inside the container (excluding cache directories like `.venv`, `__pycache__`, and `node_modules`) and exports only changed files, skipping transfer altogether when nothing changed. Before each new prompt, edits or deletions made on the host are pulled back into the sandbox. In-workspace symlinks are seeded as symlinks (and single-file edits through them resolve to their real in-workspace target); escaping symlinks, `.git/`, `.env*`, and traversal paths are refused and reported to the model.
 
 ## Security & Trust Boundaries
 
