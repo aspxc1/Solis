@@ -75,34 +75,6 @@ class EditFileArgs(BaseModel):
     )
 
 
-class ListFilesArgs(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    path: str = Field(
-        default=".",
-        min_length=1,
-        description="Workspace-relative directory path to list (defaults to '.').",
-    )
-
-
-class SearchFilesArgs(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    pattern: str = Field(
-        min_length=1,
-        description="Regular expression pattern to search for via ripgrep.",
-    )
-    path: str = Field(
-        default=".",
-        min_length=1,
-        description="Workspace-relative directory or file path to search within.",
-    )
-    glob: str | None = Field(
-        default=None,
-        min_length=1,
-        description="Optional ripgrep glob filter (e.g. '*.py' or '!tests/**').",
-    )
-
 
 class RunCommandArgs(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -350,22 +322,6 @@ def _handle_edit_file(args: EditFileArgs, sandbox: SandboxProtocol) -> str:
     return f"Replaced {count} occurrences to {args.path}"
 
 
-def _handle_list_files(args: ListFilesArgs, sandbox: SandboxProtocol) -> str:
-    files = sandbox.list_files(args.path)
-    if not files:
-        return "(no files)"
-    return "\n".join(files)
-
-
-def _handle_search_files(args: SearchFilesArgs, sandbox: SandboxProtocol) -> str:
-    search_matches, truncated = sandbox.search_files(args.pattern, path=args.path, glob=args.glob)
-    if not search_matches:
-        return "(no matches)"
-
-    if truncated:
-        search_matches.append("[results truncated — narrow with path or glob]")
-    return "\n".join(search_matches)
-
 
 def _handle_run_command(args: RunCommandArgs, sandbox: SandboxProtocol) -> str:
     exec_res = sandbox.exec(["/bin/sh", "-c", args.command], timeout_s=args.timeout_s)
@@ -496,23 +452,12 @@ def build_default_registry(
         handler=_handle_edit_file,
     )
     registry.register(
-        name="list_files",
-        description="List files inside a workspace directory.",
-        args_model=ListFilesArgs,
-        handler=_handle_list_files,
-    )
-    registry.register(
-        name="search_files",
-        description=(
-            "Search workspace files with a regex pattern (ripgrep). "
-            "Returns matching path:line:text entries; optionally narrow with path or glob."
-        ),
-        args_model=SearchFilesArgs,
-        handler=_handle_search_files,
-    )
-    registry.register(
         name="run_command",
-        description="Execute a shell command inside the sandbox.",
+        description=(
+            "Execute a shell command inside the offline sandbox (/workspace). "
+            "Use standard CLI tools like rg (ripgrep), find, and ls to search "
+            "and list workspace files."
+        ),
         args_model=RunCommandArgs,
         handler=_handle_run_command,
     )

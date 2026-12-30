@@ -13,9 +13,7 @@ from solis.runtime.agent_loop import (
 from solis.runtime.paths import UnsafePathError
 from solis.runtime.tools import (
     EditFileArgs,
-    SearchFilesArgs,
     _handle_edit_file,
-    _handle_search_files,
     build_default_registry,
 )
 from solis.types import (
@@ -37,8 +35,6 @@ def test_default_registry_definitions_and_duplicate_rejection() -> None:
         "read_file",
         "write_file",
         "edit_file",
-        "list_files",
-        "search_files",
         "run_command",
         "request_package",
     ]
@@ -164,7 +160,7 @@ def test_agent_loop_single_tool_per_turn_marks_extra_calls_not_executed() -> Non
         responses=[
             LLMResponse(
                 tool_calls=[
-                    ToolCall(id="c1", name="list_files", arguments={"path": "."}),
+                    ToolCall(id="c1", name="read_file", arguments={"path": "a.py"}),
                     ToolCall(id="c2", name="read_file", arguments={"path": "a.py"}),
                 ]
             ),
@@ -253,11 +249,15 @@ def test_agent_loop_post_tool_hook_and_max_steps_breaker() -> None:
 
     llm_loop = ScriptedMockLLMClient(
         responses=[
-            LLMResponse(tool_calls=[ToolCall(id="s1", name="list_files", arguments={"path": "."})]),
-            LLMResponse(tool_calls=[ToolCall(id="s2", name="list_files", arguments={"path": "."})]),
+            LLMResponse(
+                tool_calls=[ToolCall(id="s1", name="read_file", arguments={"path": "a.py"})]
+            ),
+            LLMResponse(
+                tool_calls=[ToolCall(id="s2", name="read_file", arguments={"path": "a.py"})]
+            ),
         ]
     )
-    with InMemoryFakeSandbox() as sb:
+    with InMemoryFakeSandbox(initial_files={"a.py": b"x = 1\n"}) as sb:
         breaker_res = AgentLoop(
             llm=llm_loop,
             sandbox=sb,
@@ -388,7 +388,7 @@ def test_agent_loop_on_turn_callback_receives_delta_messages() -> None:
         responses=[
             LLMResponse(raw_tool_call_errors=["bad json"]),
             LLMResponse(
-                tool_calls=[ToolCall(id="c1", name="list_files", arguments={"path": "."})]
+                tool_calls=[ToolCall(id="c1", name="read_file", arguments={"path": "a.py"})]
             ),
             LLMResponse(content="Done"),
         ]
@@ -509,41 +509,3 @@ def test_post_edit_check_hook_fires_on_successful_edit_file() -> None:
         assert ok_res.is_error is False
         assert "post-edit check failed" in ok_res.output
         assert sb.exec_history == [["python", "-m", "py_compile", "app.py"]]
-
-
-def test_handle_search_files_formats_matches_empty_and_truncation() -> None:
-    class _StubSearchSandbox(InMemoryFakeSandbox):
-        def __init__(self, result: tuple[list[str], bool]) -> None:
-            super().__init__()
-            self._result = result
-
-        def search_files(
-            self,
-            pattern: str,
-            *,
-            path: str = ".",
-            glob: str | None = None,
-            max_results: int = 50,
-        ) -> tuple[list[str], bool]:
-            return self._result
-
-    assert (
-        _handle_search_files(
-            SearchFilesArgs(pattern="missing"),
-            _StubSearchSandbox(([], False)),
-        )
-        == "(no matches)"
-    )
-    assert (
-        _handle_search_files(
-            SearchFilesArgs(pattern="foo"),
-            _StubSearchSandbox((["a.py:1:foo = 1", "b.py:2:foo = 2"], False)),
-        )
-        == "a.py:1:foo = 1\nb.py:2:foo = 2"
-    )
-    truncated_out = _handle_search_files(
-        SearchFilesArgs(pattern="foo"),
-        _StubSearchSandbox((["a.py:1:foo = 1"], True)),
-    )
-    assert truncated_out.startswith("a.py:1:foo = 1\n")
-    assert "truncated" in truncated_out.lower()

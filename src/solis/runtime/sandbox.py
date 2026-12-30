@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import base64
 import io
-import json
 import tarfile
 import threading
 import time
@@ -35,10 +34,6 @@ MANAGED_LABEL_KEY = "solis.managed"
 RUN_ID_LABEL_KEY = "solis.run_id"
 SANDBOX_UID = 1000
 SANDBOX_GID = 1000
-SEARCH_MAX_LINE_CHARS = 200
-SEARCH_SKIP_DIRS: frozenset[str] = frozenset(
-    {".git", ".venv", "__pycache__", "node_modules", ".pytest_cache", ".mypy_cache", ".ruff_cache"}
-)
 
 _EXIT_NOT_FOUND = 11
 _EXIT_WRONG_TYPE = 12
@@ -49,11 +44,6 @@ _RESOLVE_PATH_SNIPPET = """
 import os, sys
 root, rel = sys.argv[1], sys.argv[2]
 cur = root if rel == "." else os.path.join(root, rel)
-"""
-
-_CHECK_PATH_SCRIPT = _RESOLVE_PATH_SNIPPET + """
-if not os.path.exists(cur):
-    sys.exit(11)
 """
 
 _READ_FILE_SCRIPT = _RESOLVE_PATH_SNIPPET + """
@@ -84,26 +74,6 @@ if not os.path.lexists(cur):
 if not os.path.islink(cur) and os.path.isdir(cur):
     sys.exit(12)
 os.unlink(cur)
-"""
-
-_LIST_FILES_SCRIPT = _RESOLVE_PATH_SNIPPET + """
-import json
-if not os.path.exists(cur):
-    sys.exit(11)
-if not os.path.isdir(cur):
-    sys.exit(12)
-root_real = os.path.realpath(root)
-found = []
-for dirpath, dirnames, filenames in os.walk(cur, followlinks=False):
-    dirnames[:] = [d for d in dirnames if not os.path.islink(os.path.join(dirpath, d))]
-    for fname in filenames:
-        full = os.path.join(dirpath, fname)
-        if os.path.islink(full):
-            real = os.path.realpath(full)
-            if not real.startswith(root_real + os.sep) or not os.path.isfile(real):
-                continue
-        found.append(os.path.relpath(full, root).replace(os.sep, "/"))
-sys.stdout.write(json.dumps(sorted(found)))
 """
 
 
@@ -182,15 +152,6 @@ def _collect_bounded_stream(
     return bytes(stdout_buf), bytes(stderr_buf), stdout_truncated, stderr_truncated
 
 
-def _validate_search_glob(glob: str) -> str:
-    cleaned = glob.strip()
-    if not cleaned:
-        raise UnsafePathError("Search glob must not be empty")
-    if any(ch in cleaned for ch in ("\x00", "\n", "\r", "\\")) or cleaned.startswith("-"):
-        raise UnsafePathError(f"Unsafe search glob: {glob!r}")
-    return cleaned
-
-
 def format_numbered_lines(
     content: str,
     *,
@@ -253,17 +214,6 @@ class SandboxProtocol(Protocol):
     def write_file(self, path: str, content: str) -> None: ...
 
     def delete_file(self, path: str) -> None: ...
-
-    def list_files(self, path: str = ".") -> list[str]: ...
-
-    def search_files(
-        self,
-        pattern: str,
-        *,
-        path: str = ".",
-        glob: str | None = None,
-        max_results: int = 50,
-    ) -> tuple[list[str], bool]: ...
 
     def exec(self, argv: list[str], *, timeout_s: float = 30.0) -> ExecResult: ...
 
@@ -585,86 +535,6 @@ class DockerSandbox:
         self._require_started()
         norm = normalize_workspace_path(path)
         self._run_fs_script("delete_file", _DELETE_FILE_SCRIPT, [WORKSPACE_DIR, norm], norm=norm)
-
-    def list_files(self, path: str = ".") -> list[str]:
-        self._require_started()
-        norm = normalize_workspace_path(path, allow_root=True)
-        stdout = self._run_fs_script(
-            "list_files",
-            _LIST_FILES_SCRIPT,
-            [WORKSPACE_DIR, norm],
-            norm=norm,
-            wrong_type_exc=NotADirectoryError,
-        )
-        parsed: object = json.loads(stdout)
-        if not isinstance(parsed, list):
-            raise SandboxError("list_files helper returned non-list payload")
-        return [str(item) for item in parsed]
-
-    def search_files(
-        self,
-        pattern: str,
-        *,
-        path: str = ".",
-        glob: str | None = None,
-        max_results: int = 50,
-    ) -> tuple[list[str], bool]:
-        self._require_started()
-        if not pattern:
-            raise ValueError("Search pattern must not be empty")
-        if max_results < 1:
-            raise ValueError(f"max_results must be >= 1, got {max_results}")
-        norm = normalize_workspace_path(path, allow_root=True)
-        clean_glob = _validate_search_glob(glob) if glob is not None else None
-        self._run_fs_script(
-            "search_files path check",
-            _CHECK_PATH_SCRIPT,
-            [WORKSPACE_DIR, norm],
-            norm=norm,
-        )
-
-        argv = [
-            "rg",
-            "--no-heading",
-            "--line-number",
-            "--with-filename",
-            "--color",
-            "never",
-            "--no-follow",
-            "--sort",
-            "path",
-            "--max-columns",
-            str(SEARCH_MAX_LINE_CHARS),
-            "--max-columns-preview",
-        ]
-        for skip_dir in sorted(SEARCH_SKIP_DIRS):
-            argv.extend(["--glob", f"!{skip_dir}/**"])
-        if clean_glob is not None:
-            argv.extend(["--glob", clean_glob])
-        argv.extend(["--", pattern, norm])
-
-        res = self._exec_raw(
-            argv,
-            timeout_s=self.config.default_timeout_s,
-            max_output_bytes=self.config.max_output_bytes,
-            check_oom=False,
-        )
-        if res.exit_code == 1:
-            return [], False
-        if res.exit_code == 2:
-            detail = res.stderr.strip() or "invalid search pattern"
-            raise ValueError(f"search_files failed: {detail}")
-        if res.exit_code != 0:
-            raise SandboxError(
-                f"search_files({pattern!r}) failed ({res.exit_code}): {res.stderr}"
-            )
-
-        raw_lines = res.stdout.splitlines()
-        if res.stdout_truncated and raw_lines:
-            raw_lines = raw_lines[:-1]
-        cleaned = [line.removeprefix("./") for line in raw_lines if line]
-        truncated = res.stdout_truncated or len(cleaned) > max_results
-        return cleaned[:max_results], truncated
 
     def _read_oom_kill_count(self) -> int | None:
         if not self._started or self._client is None or self._container is None:

@@ -132,7 +132,7 @@ def test_circuit_breaker_record_llm_response_trips_caps(
             [
                 LLMResponse(
                     model="gpt-4o-mini",
-                    tool_calls=[ToolCall(id="t1", name="list_files", arguments={"path": "."})],
+                    tool_calls=[ToolCall(id="t1", name="read_file", arguments={"path": "a.py"})],
                 )
             ],
             False,
@@ -143,7 +143,7 @@ def test_circuit_breaker_record_llm_response_trips_caps(
             [
                 LLMResponse(
                     model="gpt-4o-mini",
-                    tool_calls=[ToolCall(id="t1", name="list_files", arguments={"path": "."})],
+                    tool_calls=[ToolCall(id="t1", name="read_file", arguments={"path": "a.py"})],
                     usage=TokenUsage(prompt_tokens=30, completion_tokens=20),
                 )
             ],
@@ -155,7 +155,7 @@ def test_circuit_breaker_record_llm_response_trips_caps(
             [
                 LLMResponse(
                     model="gpt-4o-mini",
-                    tool_calls=[ToolCall(id="t1", name="list_files", arguments={"path": "."})],
+                    tool_calls=[ToolCall(id="t1", name="read_file", arguments={"path": "a.py"})],
                 )
             ],
             True,
@@ -200,7 +200,7 @@ def test_agent_loop_with_circuit_breaker(
                 clock.advance(10.0)
             return res
 
-    with InMemoryFakeSandbox() as sb:
+    with InMemoryFakeSandbox(initial_files={"a.py": b"x = 1\n"}) as sb:
         result = AgentLoop(
             llm=AdvancingLLM(),
             sandbox=sb,

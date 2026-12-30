@@ -58,12 +58,11 @@ def test_docker_sandbox_lifecycle_and_uid1000_editability() -> None:
             )
             assert res.exit_code == 0, res.stderr
 
-            assert sb.list_files(".") == ["src/app.py"]
             exported = sb.export_files()
             assert exported == {"src/app.py": b"x = 10\ny = 20\nz = 30\n"}
 
             sb.delete_file("src/app.py")
-            assert sb.list_files(".") == []
+            assert sb.export_files() == {}
             sb.delete_file("src/app.py")
 
         assert (
@@ -142,7 +141,7 @@ def test_docker_sandbox_hardening_invariants() -> None:
 
 
 @pytest.mark.docker
-def test_docker_sandbox_skips_symlinks_on_list_and_export() -> None:
+def test_docker_sandbox_skips_symlinks_on_export() -> None:
     run_id = f"test-sym-{uuid.uuid4().hex[:8]}"
     docker_client = docker.from_env()
     try:
@@ -160,7 +159,6 @@ def test_docker_sandbox_skips_symlinks_on_list_and_export() -> None:
             )
             assert plant.exit_code == 0
 
-            assert sb.list_files(".") == ["alias.txt", "ok.txt"]
             assert sb.read_file("alias.txt") == "1: hi"
             sb.write_file("alias.txt", "updated\n")
             assert sb.export_files() == {"ok.txt": b"updated\n"}
@@ -329,45 +327,6 @@ def test_prune_orphans_removes_leaked_container_and_volume() -> None:
             )
             == []
         )
-    finally:
-        prune_orphans(docker_client, run_id=run_id)
-
-
-@pytest.mark.docker
-def test_docker_sandbox_search_files_ripgrep() -> None:
-    run_id = f"test-rg-{uuid.uuid4().hex[:8]}"
-    docker_client = docker.from_env()
-    try:
-        with DockerSandbox(run_id=run_id, client=docker_client) as sb:
-            sb.seed_files(
-                {
-                    "a.py": b"foo = 1\n",
-                    "sub/b.py": b"bar = 2\n",
-                    "sub/c.txt": b"foo text\n",
-                    "__pycache__/cached.py": b"foo cached\n",
-                }
-            )
-            matches, truncated = sb.search_files("foo|bar")
-            assert truncated is False
-            assert matches == [
-                "a.py:1:foo = 1",
-                "sub/b.py:1:bar = 2",
-                "sub/c.txt:1:foo text",
-            ]
-
-            filtered, f_trunc = sb.search_files("foo|bar", path="sub", glob="*.py")
-            assert f_trunc is False
-            assert filtered == ["sub/b.py:1:bar = 2"]
-
-            capped, c_trunc = sb.search_files("foo|bar", max_results=2)
-            assert c_trunc is True
-            assert len(capped) == 2
-
-            empty, e_trunc = sb.search_files("absent_token")
-            assert (empty, e_trunc) == ([], False)
-
-            with pytest.raises(ValueError):
-                sb.search_files("[unclosed")
     finally:
         prune_orphans(docker_client, run_id=run_id)
 

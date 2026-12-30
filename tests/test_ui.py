@@ -98,10 +98,10 @@ def test_session_ui_plain_fallback_has_no_ansi() -> None:
 def test_session_ui_rich_turn_escapes_brackets_safely() -> None:
     out = io.StringIO()
     ui = SessionUI(out, force_rich=True, width=100)
-    call = ToolCall(id="c1", name="search_files", arguments={"pattern": "[red]literal[/red]"})
+    call = ToolCall(id="c1", name="run_command", arguments={"command": "rg '[red]literal[/red]'"})
     res = ToolResult(
         tool_call_id="c1",
-        tool_name="search_files",
+        tool_name="run_command",
         output="match [red]literal[/red]",
     )
     turn = LoopTurn(

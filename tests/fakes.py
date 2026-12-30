@@ -1,34 +1,18 @@
 from __future__ import annotations
 
-import fnmatch
-import re
 from collections import deque
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from pathlib import PurePosixPath
 from typing import Self
 
 from solis.runtime.packages import PackageManager, validate_package_specs
 from solis.runtime.paths import normalize_workspace_path
 from solis.runtime.sandbox import (
-    SEARCH_MAX_LINE_CHARS,
-    SEARCH_SKIP_DIRS,
     SandboxError,
     SandboxNotStartedError,
-    _validate_search_glob,
     format_numbered_lines,
 )
 from solis.types import ChatMessage, ExecResult, LLMResponse, ToolDefinition
-
-
-def _matches_search_glob(file_path: str, clean_glob: str) -> bool:
-    negated = clean_glob.startswith("!")
-    pattern = clean_glob[1:] if negated else clean_glob
-    if "/" in pattern:
-        matched = fnmatch.fnmatch(file_path, pattern)
-    else:
-        matched = fnmatch.fnmatch(PurePosixPath(file_path).name, pattern)
-    return not matched if negated else matched
 
 
 class InMemoryFakeSandbox:
@@ -120,68 +104,6 @@ class InMemoryFakeSandbox:
         self._require_started()
         norm = normalize_workspace_path(path)
         self._files.pop(norm, None)
-
-    def list_files(self, path: str = ".") -> list[str]:
-        self._require_started()
-        norm = normalize_workspace_path(path, allow_root=True)
-        if norm == ".":
-            return sorted(self._files.keys())
-        prefix = f"{norm}/"
-        return sorted(file_path for file_path in self._files if file_path.startswith(prefix))
-
-    def search_files(
-        self,
-        pattern: str,
-        *,
-        path: str = ".",
-        glob: str | None = None,
-        max_results: int = 50,
-    ) -> tuple[list[str], bool]:
-        self._require_started()
-        if not pattern:
-            raise ValueError("Search pattern must not be empty")
-        if max_results < 1:
-            raise ValueError(f"max_results must be >= 1, got {max_results}")
-        norm = normalize_workspace_path(path, allow_root=True)
-        clean_glob = _validate_search_glob(glob) if glob is not None else None
-        try:
-            regex = re.compile(pattern)
-        except re.error as exc:
-            raise ValueError(f"Invalid search pattern: {exc}") from exc
-
-        if norm == ".":
-            candidate_paths = sorted(self._files.keys())
-        elif norm in self._files:
-            candidate_paths = [norm]
-        else:
-            prefix = f"{norm}/"
-            candidate_paths = sorted(p for p in self._files if p.startswith(prefix))
-            if not candidate_paths:
-                raise FileNotFoundError(norm)
-
-        matches: list[str] = []
-        for file_path in candidate_paths:
-            if any(part in SEARCH_SKIP_DIRS for part in PurePosixPath(file_path).parts[:-1]):
-                continue
-            if clean_glob is not None and not _matches_search_glob(file_path, clean_glob):
-                continue
-            raw = self._files[file_path]
-            if b"\x00" in raw:
-                continue
-            try:
-                text = raw.decode("utf-8")
-            except UnicodeDecodeError:
-                continue
-            for line_no, line in enumerate(text.splitlines(), start=1):
-                if regex.search(line) is None:
-                    continue
-                if len(matches) >= max_results:
-                    return matches, True
-                if len(line) > SEARCH_MAX_LINE_CHARS:
-                    line = f"{line[:SEARCH_MAX_LINE_CHARS]}..."
-                matches.append(f"{file_path}:{line_no}:{line}")
-
-        return matches, False
 
     def exec(self, argv: list[str], *, timeout_s: float = 30.0) -> ExecResult:
         self._require_started()

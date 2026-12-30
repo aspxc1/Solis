@@ -38,10 +38,10 @@ def _sample_messages() -> list[ChatMessage]:
         ChatMessage(role=MessageRole.TOOL, tool_call_id="t0", name="read_file", content=big_old),
         ChatMessage(
             role=MessageRole.ASSISTANT,
-            tool_calls=[ToolCall(id="t1", name="list_files", arguments={"path": "."})],
+            tool_calls=[ToolCall(id="t1", name="read_file", arguments={"path": "small.py"})],
         ),
         ChatMessage(
-            role=MessageRole.TOOL, tool_call_id="t1", name="list_files", content=small_old
+            role=MessageRole.TOOL, tool_call_id="t1", name="read_file", content=small_old
         ),
         ChatMessage(
             role=MessageRole.ASSISTANT,

@@ -85,14 +85,8 @@ def format_preview(text: str) -> str:
 
 
 def format_tool_target(call: ToolCall) -> str:
-    if call.name in {"read_file", "write_file", "edit_file", "list_files"}:
+    if call.name in {"read_file", "write_file", "edit_file"}:
         return str(call.arguments.get("path", "."))
-    if call.name == "search_files":
-        pattern = repr(call.arguments.get("pattern", ""))
-        raw_path = call.arguments.get("path")
-        if raw_path and raw_path != ".":
-            return f"{pattern}, path={raw_path}"
-        return pattern
     if call.name in {"run_command", "web_search"}:
         key = "command" if call.name == "run_command" else "query"
         return json.dumps(_clip_single_line(str(call.arguments.get(key, ""))))

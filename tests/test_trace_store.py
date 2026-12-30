@@ -71,11 +71,11 @@ def test_trace_store_run_step_message_round_trip(tmp_path: Path) -> None:
         started_at=t3,
     )
 
-    tc0 = ToolCall(id="call-0", name="list_files", arguments={"path": "."})
-    tr0 = ToolResult(tool_call_id="call-0", tool_name="list_files", output="app.py")
+    tc0 = ToolCall(id="call-0", name="read_file", arguments={"path": "app.py"})
+    tr0 = ToolResult(tool_call_id="call-0", tool_name="read_file", output="app.py")
     msg_a0 = ChatMessage(role=MessageRole.ASSISTANT, content=None, tool_calls=[tc0])
     msg_t0 = ChatMessage(
-        role=MessageRole.TOOL, content="app.py", tool_call_id="call-0", name="list_files"
+        role=MessageRole.TOOL, content="app.py", tool_call_id="call-0", name="read_file"
     )
     step0 = StepRecord(
         run_id="run-1",
@@ -284,7 +284,7 @@ def test_agent_loop_on_turn_persists_live_into_trace_store(tmp_path: Path) -> No
     llm = ScriptedMockLLMClient(
         responses=[
             LLMResponse(
-                tool_calls=[ToolCall(id="c1", name="list_files", arguments={"path": "."})],
+                tool_calls=[ToolCall(id="c1", name="read_file", arguments={"path": "a.py"})],
                 usage=TokenUsage(prompt_tokens=15, completion_tokens=5),
             ),
             LLMResponse(
